@@ -503,19 +503,10 @@ void TebLocalPlannerROS::updateObstacleContainerWithCostmapConverter()
   if (obstacles && !obstacles->header.frame_id.empty()) {
     obstacles_frame = obstacles->header.frame_id;
   }
-  if (cfg_->obstacles.enable_vehicle_scan_grid) {
-    updateVehicleScanOccupancyGrid(obstacles, obstacles_frame);
-  }
   const bool run_front_scan_only = (!obstacles &&
     cfg_->wall_line.enable_front_scan_protrusion_check &&
     is_edge_following_mode_);
   if (!obstacles && !run_front_scan_only) {
-    if (cfg_->obstacles.enable_vehicle_scan_grid) {
-      appendVehicleScanInflatedHullObstacles();
-    }
-    if (cfg_->obstacles.enable_vehicle_scan_grid && cfg_->obstacles.publish_vehicle_scan_grid) {
-      publishVehicleScanOccupancyGrid();
-    }
     return;
   }
 
@@ -722,9 +713,6 @@ void TebLocalPlannerROS::updateObstacleContainerWithCostmapConverter()
     robot_pose_.position(),
     obstacles_frame);
 
-  if (cfg_->obstacles.enable_vehicle_scan_grid) {
-    appendVehicleScanInflatedHullObstacles();
-  }
 
   // --- Add the effective wall line as a wall-guide LineObstacle (side-clearance only) ---
   if (use_wall_line_filter)
@@ -736,10 +724,6 @@ void TebLocalPlannerROS::updateObstacleContainerWithCostmapConverter()
     obstacles_.push_back(wall_guide);
   }
 
-  // OccupancyGrid 仅在 costmap_converter 流程末尾发布（不在纯 costmap 点障碍路径后发布）
-  if (cfg_->obstacles.enable_vehicle_scan_grid && cfg_->obstacles.publish_vehicle_scan_grid) {
-    publishVehicleScanOccupancyGrid();
-  }
 }
  
  

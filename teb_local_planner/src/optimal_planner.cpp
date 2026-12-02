@@ -60,6 +60,7 @@
 #include <exception>
 #include <memory>
 #include <limits>
+#include <functional>
 #include "dwb_core/exceptions.hpp"
 
 namespace teb_local_planner
@@ -99,6 +100,7 @@ void TebOptimalPlanner::initialize(nav2_util::LifecycleNode::SharedPtr node, con
   wall_line_ = wall_line;
   cost_ = HUGE_VAL;
   prefer_rotdir_ = RotType::none;
+  vehicle_obstacle_diagnostics_ = VehicleObstacleDiagnostics{};
 
   vel_start_.first = true;
   vel_start_.second.linear.x = 0;
@@ -246,7 +248,10 @@ bool TebOptimalPlanner::optimizeTEB(int iterations_innerloop, int iterations_out
 
     // 最后一轮外层迭代、清图前：按间隔打印贴边/障碍代价
     if (i == iterations_outerloop - 1)
+    {
+      updateVehicleObstacleDiagnostics();
       logWallAndObstacleCostsIfDue();
+    }
     
     if (compute_cost_afterwards && i==iterations_outerloop-1) // compute cost vec only in the last iteration
       computeCurrentCost(obst_cost_scale, viapoint_cost_scale, alternative_time_cost);
@@ -376,6 +381,8 @@ bool TebOptimalPlanner::buildGraph(double weight_multiplier)
     AddEdgesObstaclesLegacy(weight_multiplier);
   else
     AddEdgesObstacles(weight_multiplier);
+
+  AddEdgesVehicleObstacles(weight_multiplier);
 
   // Dynamic obstacle edges:
   // - safety predictable mode: do NOT use AddEdgesDynamicObstacles as the main path;
@@ -551,6 +558,8 @@ void TebOptimalPlanner::AddEdgesObstacles(double weight_multiplier)
       // iterate obstacles
       for (const ObstaclePtr& obst : *obstacles_)
       {
+        if (obst->isVehicleObstacle())
+          continue;  // Associated separately for every eligible pose, also in legacy mode.
         // Legacy: skip dynamic obstacles here and handle them in AddEdgesDynamicObstacles.
         // Safety mode: optional switch dynamic_obstacles_as_static_edges builds static edges
         // from the obstacle's current pose (do not hard-code; controlled by parameter).
@@ -615,6 +624,122 @@ void TebOptimalPlanner::AddEdgesObstacles(double weight_multiplier)
 }
 
 
+void TebOptimalPlanner::AddEdgesVehicleObstacles(double weight_multiplier)
+{
+  if (!obstacles_ || cfg_->optim.weight_obstacle == 0.0 || weight_multiplier == 0.0)
+    return;
+
+  const bool inflated = cfg_->obstacles.inflation_dist > cfg_->obstacles.min_obstacle_dist;
+  const double cutoff = std::max(0.0, std::max(cfg_->obstacles.inflation_dist,
+      cfg_->obstacles.min_obstacle_dist * std::max(
+        cfg_->obstacles.obstacle_association_cutoff_factor,
+        cfg_->obstacles.obstacle_association_force_inclusion_factor)));
+  const int first = cfg_->optim.weight_velocity_obstacle_ratio == 0.0 ? 1 : 0;
+  for (int i = first; i < teb_.sizePoses() - 1; ++i)
+  {
+    for (const auto& obst : *obstacles_)
+    {
+      if (!obst->isVehicleObstacle() || obst->isWallGuide())
+        continue;
+      // Signed penetration is always included, even with min_obstacle_dist=0.
+      const double distance = cfg_->robot_model->calculateDistance(teb_.Pose(i), obst.get());
+      if (distance > cutoff)
+        continue;
+      obstacles_per_vertex_[i].push_back(obst);
+      if (i == 0)
+        continue;  // Retain association for velocity-ratio edges; start pose is fixed.
+      if (inflated)
+      {
+        auto* edge = new EdgeInflatedObstacle;
+        edge->setVertex(0, teb_.PoseVertex(i));
+        Eigen::Matrix2d information = Eigen::Matrix2d::Zero();
+        information(0, 0) = cfg_->optim.weight_obstacle * weight_multiplier;
+        information(1, 1) = cfg_->optim.weight_inflation;
+        edge->setInformation(information);
+        edge->setParameters(*cfg_, cfg_->robot_model.get(), obst.get());
+        optimizer_->addEdge(edge);
+      }
+      else
+      {
+        auto* edge = new EdgeObstacle;
+        edge->setVertex(0, teb_.PoseVertex(i));
+        Eigen::Matrix<double, 1, 1> information;
+        information(0, 0) = cfg_->optim.weight_obstacle * weight_multiplier;
+        edge->setInformation(information);
+        edge->setParameters(*cfg_, cfg_->robot_model.get(), obst.get());
+        optimizer_->addEdge(edge);
+      }
+    }
+  }
+}
+
+void TebOptimalPlanner::updateVehicleObstacleDiagnostics()
+{
+  vehicle_obstacle_diagnostics_ = VehicleObstacleDiagnostics{};
+  auto& dbg = vehicle_obstacle_diagnostics_;
+  if (!obstacles_)
+    return;
+  for (const auto& obst : *obstacles_)
+    if (obst->isVehicleObstacle() && !obst->isWallGuide()) ++dbg.contours;
+
+  for (auto* edge : optimizer_->activeEdges())
+  {
+    const Obstacle* obstacle = nullptr;
+    const VertexPose* vertex = nullptr;
+    double obstacle_error = 0.0, inflation_error = 0.0;
+    if (auto* e = dynamic_cast<EdgeInflatedObstacle*>(edge))
+    {
+      obstacle = e->measurement();
+      if (!obstacle || !obstacle->isVehicleObstacle()) continue;
+      vertex = static_cast<const VertexPose*>(e->vertex(0));
+      const auto error = e->getError();
+      obstacle_error = error[0];
+      inflation_error = error[1];
+      dbg.obstacle_cost += error[0] * error[0] * e->information()(0, 0);
+      dbg.inflation_cost += error[1] * error[1] * e->information()(1, 1);
+    }
+    else if (auto* e = dynamic_cast<EdgeObstacle*>(edge))
+    {
+      obstacle = e->measurement();
+      if (!obstacle || !obstacle->isVehicleObstacle()) continue;
+      vertex = static_cast<const VertexPose*>(e->vertex(0));
+      obstacle_error = e->getError()[0];
+      dbg.obstacle_cost += obstacle_error * obstacle_error * e->information()(0, 0);
+    }
+    else continue;
+
+    ++dbg.edges;
+    if (obstacle_error > 0.0 || inflation_error > 0.0) ++dbg.nonzero_edges;
+    dbg.max_obstacle_error = std::max(dbg.max_obstacle_error, obstacle_error);
+    dbg.max_inflation_error = std::max(dbg.max_inflation_error, inflation_error);
+    const double distance = cfg_->robot_model->calculateDistance(vertex->pose(), obstacle);
+    dbg.min_edge_distance = std::min(dbg.min_edge_distance, distance);
+    dbg.max_penetration = std::max(dbg.max_penetration, -distance);
+  }
+}
+
+void TebOptimalPlanner::logVehicleObstacleDiagnosticsIfDue()
+{
+  const auto& dbg = vehicle_obstacle_diagnostics_;
+  const double interval = cfg_->obstacles.vehicle_obstacle_debug_log_interval;
+  if (!node_ || interval <= 0.0 || dbg.contours == 0)
+    return;
+  const auto now = node_->now();
+  if (last_vehicle_obstacle_log_time_.nanoseconds() != 0 &&
+      now >= last_vehicle_obstacle_log_time_ &&
+      (now - last_vehicle_obstacle_log_time_).seconds() < interval)
+    return;
+  last_vehicle_obstacle_log_time_ = now;
+  RCLCPP_INFO(node_->get_logger(),
+      "[TEB vehicle] teb=%p hulls=%zu edges=%zu nonzero=%zu "
+      "error_max=(%.4f,%.4f) cost=(%.4f,%.4f) min_edge_d=%.4f "
+      "min_check_d=%.4f max_penetration=%.4f feasible=%d check_samples=%zu",
+      static_cast<const void*>(this), dbg.contours, dbg.edges, dbg.nonzero_edges,
+      dbg.max_obstacle_error, dbg.max_inflation_error, dbg.obstacle_cost, dbg.inflation_cost,
+      dbg.min_edge_distance, dbg.min_check_distance, dbg.max_penetration,
+      dbg.feasible ? 1 : 0, dbg.check_samples);
+}
+
 void TebOptimalPlanner::AddEdgesObstaclesLegacy(double weight_multiplier)
 {
   if (cfg_->optim.weight_obstacle==0 || weight_multiplier==0 || obstacles_==nullptr)
@@ -632,6 +757,8 @@ void TebOptimalPlanner::AddEdgesObstaclesLegacy(double weight_multiplier)
     
   for (ObstContainer::const_iterator obst = obstacles_->begin(); obst != obstacles_->end(); ++obst)
   {
+    if ((*obst)->isVehicleObstacle())
+      continue;
     // Same skip policy as AddEdgesObstacles (see dynamic_obstacles_as_static_edges).
     if (cfg_->obstacles.include_dynamic_obstacles && (*obst)->isDynamic() &&
         !cfg_->obstacles.dynamic_obstacles_as_static_edges)
@@ -1740,8 +1867,113 @@ bool TebOptimalPlanner::isTrajectoryFeasible(dwb_critics::ObstacleFootprintCriti
   return true;
 }
 
+bool TebOptimalPlanner::isVehicleTrajectoryFeasible()
+{
+  if (!cfg_ || !obstacles_ || !cfg_->robot_model)
+    return true;
+
+  auto& dbg = vehicle_obstacle_diagnostics_;
+  dbg.contours = 0;
+  dbg.check_samples = 0;
+  dbg.min_check_distance = HUGE_VAL;
+  dbg.max_penetration = std::max(0.0, -dbg.min_edge_distance);
+  dbg.feasible = true;
+  const double margin = std::max(0.0, cfg_->trajectory.feas_contour_margin);
+  const double radius = cfg_->robot_model->getCircumscribedRadius();
+  PoseSE2 rejected_pose;
+  const char* reason = "collision";
+
+  const auto sample = [&](const PoseSE2& pose, const Obstacle* obstacle) {
+    ++dbg.check_samples;
+    const double distance = cfg_->robot_model->calculateDistance(pose, obstacle);
+    if (std::isfinite(distance))
+    {
+      dbg.min_check_distance = std::min(dbg.min_check_distance, distance);
+      dbg.max_penetration = std::max(dbg.max_penetration, -distance);
+    }
+    return distance;
+  };
+  const auto hit = [&](double distance) { return !std::isfinite(distance) || distance <= margin; };
+
+  for (const auto& obstacle : *obstacles_)
+    if (obstacle->isVehicleObstacle() && !obstacle->isWallGuide()) ++dbg.contours;
+
+  for (const auto& obstacle : *obstacles_)
+  {
+    if (!obstacle->isVehicleObstacle() || obstacle->isWallGuide()) continue;
+    std::vector<double> distances;
+    for (int i = 0; i < teb_.sizePoses(); ++i)
+    {
+      const double distance = sample(teb_.Pose(i), obstacle.get());
+      distances.push_back(distance);
+      if (hit(distance))
+      {
+        rejected_pose = teb_.Pose(i);
+        dbg.feasible = false;
+        break;
+      }
+    }
+    if (!dbg.feasible) break;
+
+    // Distance cannot decrease by more than the motion of any footprint point.
+    // Certify the whole interval or bisect it; do not accept a thin obstacle
+    // merely because a fixed set of interpolated samples missed it.
+    std::size_t segment_samples = 0;
+    std::function<bool(const PoseSE2&, const PoseSE2&, double, double, int)> check_segment;
+    check_segment = [&](const PoseSE2& a, const PoseSE2& b, double da, double db, int depth) {
+      const double angle = g2o::normalize_theta(b.theta() - a.theta());
+      const double motion = (b.position() - a.position()).norm() +
+          (angle == 0.0 ? 0.0 : radius * std::abs(angle));
+      if (std::isfinite(motion) && std::max(da, db) > margin + motion)
+        return true;
+
+      const PoseSE2 middle((a.position() + b.position()) * 0.5,
+          g2o::normalize_theta(a.theta() + angle * 0.5));
+      const double dm = sample(middle, obstacle.get());
+      ++segment_samples;
+      if (hit(dm))
+      {
+        rejected_pose = middle;
+        return false;
+      }
+      if (!std::isfinite(motion) || motion <= 0.001 || depth >= 20 || segment_samples >= 8192)
+      {
+        rejected_pose = middle;
+        reason = "sweep clearance not certified";
+        return false;  // Conservative rejection at the numerical/work bound.
+      }
+      return check_segment(a, middle, da, dm, depth + 1) &&
+             check_segment(middle, b, dm, db, depth + 1);
+    };
+    for (int i = 0; i + 1 < teb_.sizePoses(); ++i)
+    {
+      segment_samples = 0;
+      if (!check_segment(teb_.Pose(i), teb_.Pose(i + 1), distances[i], distances[i + 1], 0))
+      {
+        dbg.feasible = false;
+        break;
+      }
+    }
+    if (!dbg.feasible) break;
+  }
+
+  if (!dbg.feasible)
+  {
+    if (visualization_) visualization_->publishInfeasibleRobotPose(rejected_pose, *cfg_->robot_model);
+    if (node_)
+      RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
+          "[TEB vehicle veto] %s at (%.3f,%.3f,%.3f), min_d=%.4f penetration=%.4f samples=%zu",
+          reason, rejected_pose.x(), rejected_pose.y(), rejected_pose.theta(),
+          dbg.min_check_distance, dbg.max_penetration, dbg.check_samples);
+  }
+  logVehicleObstacleDiagnosticsIfDue();
+  return dbg.feasible;
+}
+
 bool TebOptimalPlanner::isTrajectoryContourFeasible(double inscribed_radius)
 {
+  if (!isVehicleTrajectoryFeasible())
+    return false;
   if (!cfg_ || !obstacles_ || !cfg_->robot_model)
   {
     return true;

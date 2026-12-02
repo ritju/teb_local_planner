@@ -39,6 +39,8 @@
 #include "teb_local_planner/teb_config.h"
 
 #include <algorithm>
+#include <cmath>
+#include <stdexcept>
 
 using nav2_util::declare_parameter_if_not_declared;
 
@@ -141,6 +143,7 @@ void TebConfig::declareParameters(const nav2_util::LifecycleNode::SharedPtr nh, 
   declare_parameter_if_not_declared(
     nh, name + "." + "transform_global_plan_costmap_span_scale",
     rclcpp::ParameterValue(trajectory.transform_global_plan_costmap_span_scale));
+  declare_parameter_if_not_declared(nh, name + ".transform_global_plan_search_margin_m", rclcpp::ParameterValue(trajectory.transform_global_plan_search_margin_m));
   declare_parameter_if_not_declared(
     nh, name + "." + "transform_global_plan_closest_search_max_accum_dist",
     rclcpp::ParameterValue(trajectory.transform_global_plan_closest_search_max_accum_dist));
@@ -249,9 +252,12 @@ void TebConfig::declareParameters(const nav2_util::LifecycleNode::SharedPtr nh, 
   declare_parameter_if_not_declared(nh, name + "." + "vehicle_scan_grid_resolution", rclcpp::ParameterValue(obstacles.vehicle_scan_grid_resolution));
   declare_parameter_if_not_declared(nh, name + "." + "vehicle_scan_grid_width", rclcpp::ParameterValue(obstacles.vehicle_scan_grid_width));
   declare_parameter_if_not_declared(nh, name + "." + "vehicle_scan_grid_height", rclcpp::ParameterValue(obstacles.vehicle_scan_grid_height));
-  declare_parameter_if_not_declared(nh, name + "." + "vehicle_scan_polygon_fill_threshold", rclcpp::ParameterValue(obstacles.vehicle_scan_polygon_fill_threshold));
-  declare_parameter_if_not_declared(nh, name + "." + "vehicle_scan_max_stale_cycles", rclcpp::ParameterValue(obstacles.vehicle_scan_max_stale_cycles));
-  declare_parameter_if_not_declared(nh, name + "." + "vehicle_scan_hull_inflation", rclcpp::ParameterValue(obstacles.vehicle_scan_hull_inflation));
+  declare_parameter_if_not_declared(nh, name + "." + "vehicle_scan_cache_time_s", rclcpp::ParameterValue(obstacles.vehicle_scan_cache_time_s));
+  declare_parameter_if_not_declared(nh, name + "." + "vehicle_hull_margin_m", rclcpp::ParameterValue(obstacles.vehicle_hull_margin_m));
+  declare_parameter_if_not_declared(nh, name + "." + "publish_vehicle_hull_debug", rclcpp::ParameterValue(obstacles.publish_vehicle_hull_debug));
+  declare_parameter_if_not_declared(nh, name + ".vehicle_goal_search_debug_log_interval", rclcpp::ParameterValue(obstacles.vehicle_goal_search_debug_log_interval));
+  declare_parameter_if_not_declared(nh, name + ".publish_vehicle_goal_search_debug", rclcpp::ParameterValue(obstacles.publish_vehicle_goal_search_debug));
+  declare_parameter_if_not_declared(nh, name + "." + "vehicle_obstacle_debug_log_interval", rclcpp::ParameterValue(obstacles.vehicle_obstacle_debug_log_interval));
   declare_parameter_if_not_declared(nh, name + "." + "publish_vehicle_scan_grid", rclcpp::ParameterValue(obstacles.publish_vehicle_scan_grid));
   declare_parameter_if_not_declared(nh, name + "." + "vehicle_scan_grid_topic", rclcpp::ParameterValue(obstacles.vehicle_scan_grid_topic));
 
@@ -576,6 +582,7 @@ void TebConfig::loadRosParamFromNodeHandle(const nav2_util::LifecycleNode::Share
     name + "." + "transform_global_plan_costmap_span_scale",
     trajectory.transform_global_plan_costmap_span_scale,
     trajectory.transform_global_plan_costmap_span_scale);
+  nh->get_parameter_or(name + ".transform_global_plan_search_margin_m", trajectory.transform_global_plan_search_margin_m, trajectory.transform_global_plan_search_margin_m);
   nh->get_parameter_or(
     name + "." + "transform_global_plan_closest_search_max_accum_dist",
     trajectory.transform_global_plan_closest_search_max_accum_dist,
@@ -699,12 +706,23 @@ void TebConfig::loadRosParamFromNodeHandle(const nav2_util::LifecycleNode::Share
   nh->get_parameter_or(name + "." + "vehicle_scan_grid_resolution", obstacles.vehicle_scan_grid_resolution, obstacles.vehicle_scan_grid_resolution);
   nh->get_parameter_or(name + "." + "vehicle_scan_grid_width", obstacles.vehicle_scan_grid_width, obstacles.vehicle_scan_grid_width);
   nh->get_parameter_or(name + "." + "vehicle_scan_grid_height", obstacles.vehicle_scan_grid_height, obstacles.vehicle_scan_grid_height);
-  nh->get_parameter_or(name + "." + "vehicle_scan_polygon_fill_threshold", obstacles.vehicle_scan_polygon_fill_threshold, obstacles.vehicle_scan_polygon_fill_threshold);
-  nh->get_parameter_or(name + "." + "vehicle_scan_max_stale_cycles", obstacles.vehicle_scan_max_stale_cycles, obstacles.vehicle_scan_max_stale_cycles);
-  nh->get_parameter_or(name + "." + "vehicle_scan_hull_inflation", obstacles.vehicle_scan_hull_inflation, obstacles.vehicle_scan_hull_inflation);
+  nh->get_parameter_or(name + "." + "vehicle_scan_cache_time_s", obstacles.vehicle_scan_cache_time_s, obstacles.vehicle_scan_cache_time_s);
+  if (!std::isfinite(obstacles.vehicle_scan_cache_time_s) || obstacles.vehicle_scan_cache_time_s <= 0.0) {
+    throw std::invalid_argument("vehicle_scan_cache_time_s must be finite and > 0 seconds");
+  }
+  nh->get_parameter_or(name + "." + "vehicle_hull_margin_m", obstacles.vehicle_hull_margin_m, obstacles.vehicle_hull_margin_m);
+  nh->get_parameter_or(name + "." + "publish_vehicle_hull_debug", obstacles.publish_vehicle_hull_debug, obstacles.publish_vehicle_hull_debug);
+  nh->get_parameter_or(name + ".vehicle_goal_search_debug_log_interval", obstacles.vehicle_goal_search_debug_log_interval, obstacles.vehicle_goal_search_debug_log_interval);
+  nh->get_parameter_or(name + ".publish_vehicle_goal_search_debug", obstacles.publish_vehicle_goal_search_debug, obstacles.publish_vehicle_goal_search_debug);
+  nh->get_parameter_or(name + "." + "vehicle_obstacle_debug_log_interval", obstacles.vehicle_obstacle_debug_log_interval, obstacles.vehicle_obstacle_debug_log_interval);
   nh->get_parameter_or(name + "." + "publish_vehicle_scan_grid", obstacles.publish_vehicle_scan_grid, obstacles.publish_vehicle_scan_grid);
   nh->get_parameter_or(name + "." + "vehicle_scan_grid_topic", obstacles.vehicle_scan_grid_topic, obstacles.vehicle_scan_grid_topic);
   
+  if (!std::isfinite(trajectory.transform_global_plan_search_margin_m) ||
+      !std::isfinite(obstacles.vehicle_goal_search_debug_log_interval)) {
+    throw std::invalid_argument("Vehicle goal search margin and log interval must be finite");
+  }
+
   // Optimization
   nh->get_parameter_or(name + "." + "no_inner_iterations", optim.no_inner_iterations, optim.no_inner_iterations);
   nh->get_parameter_or(name + "." + "no_outer_iterations", optim.no_outer_iterations, optim.no_outer_iterations);
@@ -1061,12 +1079,38 @@ rcl_interfaces::msg::SetParametersResult
   auto result = rcl_interfaces::msg::SetParametersResult();
   std::lock_guard<std::mutex> l(config_mutex_);
 
+  // Validate before mutating any parameter in this callback batch.
+  for (const auto& parameter : parameters) {
+    if (parameter.get_name() == node_name + ".vehicle_scan_cache_time_s" &&
+        (parameter.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE ||
+         !std::isfinite(parameter.as_double()) || parameter.as_double() <= 0.0)) {
+      result.successful = false;
+      result.reason = "vehicle_scan_cache_time_s must be finite and > 0 seconds";
+      return result;
+    }
+  }
+
+  for (const auto& parameter : parameters) {
+    if ((parameter.get_name() == node_name + ".transform_global_plan_search_margin_m" ||
+         parameter.get_name() == node_name + ".vehicle_goal_search_debug_log_interval") &&
+        (parameter.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE || !std::isfinite(parameter.as_double()))) {
+      result.successful = false;
+      result.reason = "Vehicle goal search margin and log interval must be finite doubles";
+      return result;
+    }
+  }
+
   bool reload_footprint = false;
   
   for (auto parameter : parameters) {
     const auto & type = parameter.get_type();
     const auto & name = parameter.get_name();
 
+    if (name == node_name + ".publish_vehicle_goal_search_debug" &&
+        type == rcl_interfaces::msg::ParameterType::PARAMETER_BOOL) {
+      obstacles.publish_vehicle_goal_search_debug = parameter.as_bool();
+      continue;
+    }
     if (name == "debug_mode" && type == rcl_interfaces::msg::ParameterType::PARAMETER_BOOL) {
       debug_mode.store(parameter.as_bool(), std::memory_order_relaxed);
       continue;
@@ -1155,6 +1199,8 @@ rcl_interfaces::msg::SetParametersResult
         trajectory.transformed_plan_row_terminal_arrive_distance = parameter.as_double();
       } else if (name == node_name + ".transform_global_plan_costmap_span_scale") {
         trajectory.transform_global_plan_costmap_span_scale = parameter.as_double();
+      } else if (name == node_name + ".transform_global_plan_search_margin_m") {
+        trajectory.transform_global_plan_search_margin_m = parameter.as_double();
       } else if (name == node_name + ".transform_global_plan_closest_search_max_accum_dist") {
         trajectory.transform_global_plan_closest_search_max_accum_dist = parameter.as_double();
       } else if (name == node_name + ".transform_global_plan_goal_occupied_tolerance") {
@@ -1244,12 +1290,16 @@ rcl_interfaces::msg::SetParametersResult
         obstacles.vehicle_scan_grid_width = parameter.as_double();
       } else if (name == node_name + ".vehicle_scan_grid_height") {
         obstacles.vehicle_scan_grid_height = parameter.as_double();
-      } else if (name == node_name + ".vehicle_scan_polygon_fill_threshold") {
-        obstacles.vehicle_scan_polygon_fill_threshold = parameter.as_int();
-      } else if (name == node_name + ".vehicle_scan_max_stale_cycles") {
-        obstacles.vehicle_scan_max_stale_cycles = parameter.as_int();
-      } else if (name == node_name + ".vehicle_scan_hull_inflation") {
-        obstacles.vehicle_scan_hull_inflation = parameter.as_double();
+      } else if (name == node_name + ".vehicle_scan_cache_time_s") {
+        obstacles.vehicle_scan_cache_time_s = parameter.as_double();
+      } else if (name == node_name + ".vehicle_hull_margin_m") {
+        obstacles.vehicle_hull_margin_m = parameter.as_double();
+      } else if (name == node_name + ".publish_vehicle_hull_debug") {
+        obstacles.publish_vehicle_hull_debug = parameter.as_bool();
+      } else if (name == node_name + ".vehicle_goal_search_debug_log_interval") {
+        obstacles.vehicle_goal_search_debug_log_interval = parameter.as_double();
+      } else if (name == node_name + ".vehicle_obstacle_debug_log_interval") {
+        obstacles.vehicle_obstacle_debug_log_interval = parameter.as_double();
       } else if (name == node_name + ".publish_vehicle_scan_grid") {
         obstacles.publish_vehicle_scan_grid = parameter.as_bool();
       } else if (name == node_name + ".vehicle_scan_grid_topic") {

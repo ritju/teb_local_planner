@@ -316,6 +316,7 @@ void TebLocalPlannerROS::resetOccupiedGoalState()
   occupied_goal_near_clear_since_ = rclcpp::Time(0, 0, clock_->get_clock_type());
   occupied_goal_clear_active_ = false;
   occupied_goal_blocking_cells_.clear();
+  occupied_goal_vehicle_blocked_ = false;
   goal_standoff_latched_ = false;
   goal_standoff_search_done_ = false;
   goal_standoff_plan_idx_ = -1;

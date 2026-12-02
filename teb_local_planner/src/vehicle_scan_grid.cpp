@@ -1,9 +1,8 @@
 /*********************************************************************
- * Rolling vehicle scan grid + inflated convex hull obstacles for TEB
+ * Time-cached vehicle point-cloud grid + inflated convex hull obstacles for TEB
  *********************************************************************/
 #include "teb_local_planner/teb_local_planner_ros.h"
 
-#include <tf2_eigen/tf2_eigen.hpp>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
 #include <tf2_sensor_msgs/tf2_sensor_msgs.hpp>
 
@@ -24,27 +23,6 @@ constexpr uint8_t kOcc = 0;
 double cross2d(const Eigen::Vector2d& O, const Eigen::Vector2d& A, const Eigen::Vector2d& B)
 {
   return (A.x() - O.x()) * (B.y() - O.y()) - (A.y() - O.y()) * (B.x() - O.x());
-}
-
-bool pointInPolygonXY(double x, double y, const std::vector<Eigen::Vector2d>& poly)
-{
-  if (poly.size() < 3) {
-    return false;
-  }
-  bool inside = false;
-  const int n = static_cast<int>(poly.size());
-  for (int i = 0, j = n - 1; i < n; j = i++) {
-    const double xi = poly[static_cast<size_t>(i)].x();
-    const double yi = poly[static_cast<size_t>(i)].y();
-    const double xj = poly[static_cast<size_t>(j)].x();
-    const double yj = poly[static_cast<size_t>(j)].y();
-    const bool intersect = ((yi > y) != (yj > y)) &&
-      (x < (xj - xi) * (y - yi) / (yj - yi + 1e-18) + xi);
-    if (intersect) {
-      inside = !inside;
-    }
-  }
-  return inside;
 }
 
 std::vector<Eigen::Vector2d> convexHullMonotone(std::vector<Eigen::Vector2d> P)
@@ -74,34 +52,41 @@ std::vector<Eigen::Vector2d> convexHullMonotone(std::vector<Eigen::Vector2d> P)
   return H;
 }
 
-void inflateHullRadially(std::vector<Eigen::Vector2d>& hull, double inflation)
+std::vector<Eigen::Vector2d> expandConvexHull(
+  const std::vector<Eigen::Vector2d>& hull, double margin)
 {
-  if (hull.empty() || inflation <= 0.0) {
-    return;
+  if (hull.empty() || margin <= 0.0) {
+    return hull;
   }
-  Eigen::Vector2d c(0.0, 0.0);
+  // Approximate the Minkowski sum with a disk. A fixed vertex scale does not
+  // give a fixed clearance along the sides of vehicles of different sizes.
+  constexpr int kDirections = 32;
+  std::vector<Eigen::Vector2d> expanded;
+  expanded.reserve(hull.size() * kDirections);
   for (const auto& p : hull) {
-    c += p;
-  }
-  c /= static_cast<double>(hull.size());
-  for (auto& v : hull) {
-    Eigen::Vector2d d = v - c;
-    const double len = d.norm();
-    if (len > 1e-9) {
-      v += (d / len) * inflation;
+    for (int i = 0; i < kDirections; ++i) {
+      const double angle = 2.0 * M_PI * static_cast<double>(i) / kDirections;
+      expanded.emplace_back(
+        p.x() + margin * std::cos(angle),
+        p.y() + margin * std::sin(angle));
     }
   }
+  return convexHullMonotone(std::move(expanded));
 }
 
-bool aabbIntersectsGridWindow(
-  double min_x, double min_y, double max_x, double max_y,
-  int origin_ix, int origin_iy, int nx, int ny, double res)
+std::vector<Eigen::Vector2d> circleOutline(
+  const Eigen::Vector2d& center, double radius)
 {
-  const double gx0 = origin_ix * res;
-  const double gy0 = origin_iy * res;
-  const double gx1 = (origin_ix + nx) * res;
-  const double gy1 = (origin_iy + ny) * res;
-  return !(max_x < gx0 || min_x > gx1 || max_y < gy0 || min_y > gy1);
+  constexpr int kDirections = 32;
+  std::vector<Eigen::Vector2d> outline;
+  outline.reserve(kDirections);
+  for (int i = 0; i < kDirections; ++i) {
+    const double angle = 2.0 * M_PI * static_cast<double>(i) / kDirections;
+    outline.emplace_back(
+      center.x() + radius * std::cos(angle),
+      center.y() + radius * std::sin(angle));
+  }
+  return outline;
 }
 
 }  // namespace
@@ -113,248 +98,211 @@ void TebLocalPlannerROS::vehicleScanCloudCallback(
     return;
   }
   std::lock_guard<std::mutex> lock(vehicle_scan_cloud_mutex_);
-  latest_vehicle_cloud_ = std::make_shared<sensor_msgs::msg::PointCloud2>(*msg);
+  latest_vehicle_cloud_ = msg;
+  latest_vehicle_cloud_received_ns_ = clock_->now().nanoseconds();
+  ++latest_vehicle_cloud_sequence_;
 }
 
-void TebLocalPlannerROS::updateVehicleScanOccupancyGrid(
-  const costmap_converter::ObstacleArrayConstPtr& obstacles,
-  const std::string& obstacles_frame_id)
+void TebLocalPlannerROS::updateVehicleScanOccupancyGrid()
 {
   const double res = cfg_->obstacles.vehicle_scan_grid_resolution;
-  if (res < 1e-9) {
+  const double width = cfg_->obstacles.vehicle_scan_grid_width;
+  const double height = cfg_->obstacles.vehicle_scan_grid_height;
+  const double cache_time = cfg_->obstacles.vehicle_scan_cache_time_s;
+  if (!std::isfinite(res) || res < 1e-9 || !std::isfinite(width) || width < 1e-4 ||
+      !std::isfinite(height) || height < 1e-4 || !std::isfinite(cache_time) || cache_time <= 0.0) {
     return;
   }
-  const double W = cfg_->obstacles.vehicle_scan_grid_width;
-  const double H = cfg_->obstacles.vehicle_scan_grid_height;
-  if (W < 1e-4 || H < 1e-4) {
-    return;
+  const int64_t now_ns = clock_->now().nanoseconds();
+  // A simulation/bag time rewind invalidates all observations from the old timeline.
+  if (now_ns < vehicle_scan_last_update_ns_ || vehicle_scan_cached_resolution_ != res) {
+    vehicle_scan_grid_ready_ = false;
   }
+  vehicle_scan_last_update_ns_ = now_ns;
+  vehicle_scan_cached_resolution_ = res;
 
-  const double rx = robot_pose_.position().x();
-  const double ry = robot_pose_.position().y();
+  const int origin_ix = static_cast<int>(std::floor((robot_pose_.x() - 0.5 * width) / res));
+  const int origin_iy = static_cast<int>(std::floor((robot_pose_.y() - 0.5 * height) / res));
+  const int nx = std::max(1, static_cast<int>(std::ceil(width / res)));
+  const int ny = std::max(1, static_cast<int>(std::ceil(height / res)));
+  const size_t cells = static_cast<size_t>(nx) * static_cast<size_t>(ny);
+  std::vector<uint8_t> grid(cells, kFree);
+  std::vector<int64_t> last_seen(cells, 0);
+  const auto fresh = [&](int64_t observed_ns) {
+    return observed_ns <= now_ns &&
+      static_cast<double>(now_ns - observed_ns) * 1e-9 < cache_time;
+  };
 
-  const int new_origin_ix = static_cast<int>(std::floor((rx - 0.5 * W) / res));
-  const int new_origin_iy = static_cast<int>(std::floor((ry - 0.5 * H) / res));
-  const int new_nx = std::max(1, static_cast<int>(std::ceil(W / res)));
-  const int new_ny = std::max(1, static_cast<int>(std::ceil(H / res)));
-  const size_t new_cells = static_cast<size_t>(new_nx) * static_cast<size_t>(new_ny);
-
-  std::vector<uint8_t> grid_new(new_cells, kFree);
-  std::vector<uint8_t> stale_new(new_cells, 0);
-
-  if (vehicle_scan_grid_ready_ && vehicle_scan_nx_ > 0 && vehicle_scan_ny_ > 0) {
+  if (vehicle_scan_grid_ready_) {
     for (int j = 0; j < vehicle_scan_ny_; ++j) {
       for (int i = 0; i < vehicle_scan_nx_; ++i) {
-        const size_t oidx = static_cast<size_t>(i + j * vehicle_scan_nx_);
-        if (vehicle_scan_grid_[oidx] != kOcc) {
+        const size_t old_id = static_cast<size_t>(i + j * vehicle_scan_nx_);
+        if (vehicle_scan_grid_[old_id] != kOcc || !fresh(vehicle_scan_last_seen_ns_[old_id])) {
           continue;
         }
-        const int gwx = vehicle_scan_origin_ix_ + i;
-        const int gwy = vehicle_scan_origin_iy_ + j;
-        const int ni = gwx - new_origin_ix;
-        const int nj = gwy - new_origin_iy;
-        if (ni >= 0 && ni < new_nx && nj >= 0 && nj < new_ny) {
-          const size_t nid = static_cast<size_t>(ni + nj * new_nx);
-          grid_new[nid] = kOcc;
-          uint8_t os = vehicle_scan_stale_[oidx];
-          stale_new[nid] = static_cast<uint8_t>(std::min(254, static_cast<int>(os) + 1));
+        const int ni = vehicle_scan_origin_ix_ + i - origin_ix;
+        const int nj = vehicle_scan_origin_iy_ + j - origin_iy;
+        if (ni >= 0 && ni < nx && nj >= 0 && nj < ny) {
+          const size_t id = static_cast<size_t>(ni + nj * nx);
+          grid[id] = kOcc;
+          last_seen[id] = vehicle_scan_last_seen_ns_[old_id];
         }
       }
     }
   }
-
-  vehicle_scan_origin_ix_ = new_origin_ix;
-  vehicle_scan_origin_iy_ = new_origin_iy;
-  vehicle_scan_nx_ = new_nx;
-  vehicle_scan_ny_ = new_ny;
-  vehicle_scan_grid_.swap(grid_new);
-  vehicle_scan_stale_.swap(stale_new);
-  vehicle_scan_touched_.assign(new_cells, 0);
+  vehicle_scan_origin_ix_ = origin_ix;
+  vehicle_scan_origin_iy_ = origin_iy;
+  vehicle_scan_nx_ = nx;
+  vehicle_scan_ny_ = ny;
+  vehicle_scan_grid_.swap(grid);
+  vehicle_scan_last_seen_ns_.swap(last_seen);
   vehicle_scan_grid_ready_ = true;
 
-  // --- Point cloud hits (map frame) ---
-  sensor_msgs::msg::PointCloud2::SharedPtr cloud_in_map;
+  sensor_msgs::msg::PointCloud2::ConstSharedPtr cloud;
+  uint64_t sequence;
+  int64_t received_ns;
   {
     std::lock_guard<std::mutex> lock(vehicle_scan_cloud_mutex_);
-    if (latest_vehicle_cloud_ && !latest_vehicle_cloud_->data.empty()) {
-      try {
-        geometry_msgs::msg::TransformStamped tf_tr =
-          tf_->lookupTransform(cfg_->map_frame, latest_vehicle_cloud_->header.frame_id, tf2::TimePointZero);
-        sensor_msgs::msg::PointCloud2 cloud_map;
-        tf2::doTransform(*latest_vehicle_cloud_, cloud_map, tf_tr);
-        cloud_in_map = std::make_shared<sensor_msgs::msg::PointCloud2>(cloud_map);
-      } catch (const tf2::TransformException& ex) {
-        RCLCPP_DEBUG_THROTTLE(
-          logger_, *(clock_), 2000,
-          "vehicle scan: TF map<-%s: %s", latest_vehicle_cloud_->header.frame_id.c_str(), ex.what());
-      }
-    }
+    cloud = latest_vehicle_cloud_;
+    sequence = latest_vehicle_cloud_sequence_;
+    received_ns = latest_vehicle_cloud_received_ns_;
+  }
+  if (!cloud || sequence == vehicle_scan_processed_sequence_) {
+    return;
   }
 
-  if (cloud_in_map) {
-    bool has_xy = false;
-    for (const auto& f : cloud_in_map->fields) {
-      if (f.name == "x" || f.name == "y") {
-        has_xy = true;
-        break;
-      }
-    }
-    if (has_xy) {
-      sensor_msgs::PointCloud2Iterator<float> iter_x(*cloud_in_map, "x");
-      sensor_msgs::PointCloud2Iterator<float> iter_y(*cloud_in_map, "y");
-      for (; iter_x != iter_x.end(); ++iter_x, ++iter_y) {
-        const double mx = static_cast<double>(*iter_x);
-        const double my = static_cast<double>(*iter_y);
-        const int ix = static_cast<int>(std::floor(mx / res)) - vehicle_scan_origin_ix_;
-        const int iy = static_cast<int>(std::floor(my / res)) - vehicle_scan_origin_iy_;
-        if (ix >= 0 && ix < vehicle_scan_nx_ && iy >= 0 && iy < vehicle_scan_ny_) {
-          const size_t id = static_cast<size_t>(ix + iy * vehicle_scan_nx_);
-          vehicle_scan_grid_[id] = kOcc;
-          vehicle_scan_stale_[id] = 0;
-          vehicle_scan_touched_[id] = 1;
-        }
-      }
-    }
+  const int64_t stamp_ns = static_cast<int64_t>(cloud->header.stamp.sec) * 1000000000LL +
+      cloud->header.stamp.nanosec;
+  // Receive time bounds future stamps; old stamped messages cannot renew old geometry.
+  const int64_t observed_ns = stamp_ns == 0 ? received_ns : std::min(stamp_ns, received_ns);
+  if (observed_ns < 0 || stamp_ns > now_ns || !fresh(observed_ns)) {
+    vehicle_scan_processed_sequence_ = sequence;
+    RCLCPP_DEBUG_THROTTLE(logger_, *clock_, 2000,
+      "vehicle scan: expired or future frame (age=%.3f s, cache=%.3f s)",
+      static_cast<double>(now_ns - observed_ns) * 1e-9, cache_time);
+    return;
+  }
+  if (cloud->data.empty() || cloud->width == 0 || cloud->height == 0) {
+    vehicle_scan_processed_sequence_ = sequence;
+    return;
   }
 
-  // --- Polygons from converter (map frame vertices); obstacles 可为空（仅点云+衰减+发布）---
-  if (obstacles) {
-  Eigen::Affine3d tf_map_from_obs = Eigen::Affine3d::Identity();
-  bool have_tf = false;
-  if (obstacles_frame_id != cfg_->map_frame && tf_) {
+  bool has_x = false, has_y = false, has_z = false;
+  for (const auto& field : cloud->fields) {
+    const bool valid = field.datatype == sensor_msgs::msg::PointField::FLOAT32 &&
+      field.count == 1 && static_cast<uint64_t>(field.offset) + sizeof(float) <= cloud->point_step;
+    if (field.name == "x") has_x = valid;
+    if (field.name == "y") has_y = valid;
+    if (field.name == "z") has_z = valid;
+  }
+  if (!has_x || !has_y || !has_z ||
+      static_cast<uint64_t>(cloud->row_step) * cloud->height > cloud->data.size() ||
+      static_cast<uint64_t>(cloud->point_step) * cloud->width > cloud->row_step) {
+    vehicle_scan_processed_sequence_ = sequence;
+    RCLCPP_WARN_THROTTLE(logger_, *clock_, 2000,
+      "vehicle scan: invalid PointCloud2 layout or FLOAT32 xyz fields");
+    return;
+  }
+
+  sensor_msgs::msg::PointCloud2 cloud_map;
+  if (cloud->header.frame_id == cfg_->map_frame) {
+    cloud_map = *cloud;
+  } else {
     try {
-      geometry_msgs::msg::TransformStamped tr =
-        tf_->lookupTransform(cfg_->map_frame, obstacles_frame_id, tf2::TimePointZero);
-      tf_map_from_obs = tf2::transformToEigen(tr);
-      have_tf = true;
+      const auto transform = tf_->lookupTransform(
+        cfg_->map_frame, cloud->header.frame_id,
+        rclcpp::Time(cloud->header.stamp, clock_->get_clock_type()));
+      tf2::doTransform(*cloud, cloud_map, transform);
     } catch (const tf2::TransformException& ex) {
-      RCLCPP_DEBUG_THROTTLE(
-        logger_, *(clock_), 2000,
-        "vehicle grid: TF %s->map: %s", obstacles_frame_id.c_str(), ex.what());
-    }
-  } else if (obstacles_frame_id == cfg_->map_frame) {
-    have_tf = true;
-  }
-
-  const int fill_thr = std::max(1, cfg_->obstacles.vehicle_scan_polygon_fill_threshold);
-
-  for (std::size_t oi = 0; oi < obstacles->obstacles.size(); ++oi) {
-    const auto& poly = obstacles->obstacles[oi].polygon;
-    if (poly.points.size() < 3) {
-      continue;
-    }
-
-    std::vector<Eigen::Vector2d> verts;
-    verts.reserve(poly.points.size());
-    double min_x = 1e300, min_y = 1e300, max_x = -1e300, max_y = -1e300;
-    for (const auto& p : poly.points) {
-      Eigen::Vector3d v3(p.x, p.y, p.z);
-      if (have_tf && obstacles_frame_id != cfg_->map_frame) {
-        v3 = tf_map_from_obs * v3;
-      }
-      Eigen::Vector2d v2(v3.x(), v3.y());
-      verts.push_back(v2);
-      min_x = std::min(min_x, v2.x());
-      min_y = std::min(min_y, v2.y());
-      max_x = std::max(max_x, v2.x());
-      max_y = std::max(max_y, v2.y());
-    }
-
-    if (!aabbIntersectsGridWindow(
-          min_x, min_y, max_x, max_y,
-          vehicle_scan_origin_ix_, vehicle_scan_origin_iy_, vehicle_scan_nx_, vehicle_scan_ny_, res)) {
-      continue;
-    }
-
-    bool maybe_marked = false;
-    const int i0 = std::max(0, static_cast<int>(std::floor(min_x / res)) - vehicle_scan_origin_ix_);
-    const int i1 = std::min(vehicle_scan_nx_ - 1, static_cast<int>(std::ceil(max_x / res)) - vehicle_scan_origin_ix_);
-    const int j0 = std::max(0, static_cast<int>(std::floor(min_y / res)) - vehicle_scan_origin_iy_);
-    const int j1 = std::min(vehicle_scan_ny_ - 1, static_cast<int>(std::ceil(max_y / res)) - vehicle_scan_origin_iy_);
-    for (int jj = j0; jj <= j1 && !maybe_marked; ++jj) {
-      for (int ii = i0; ii <= i1; ++ii) {
-        const size_t id = static_cast<size_t>(ii + jj * vehicle_scan_nx_);
-        if (vehicle_scan_grid_[id] == kOcc) {
-          const double cx = (vehicle_scan_origin_ix_ + ii + 0.5) * res;
-          const double cy = (vehicle_scan_origin_iy_ + jj + 0.5) * res;
-          if (pointInPolygonXY(cx, cy, verts)) {
-            maybe_marked = true;
-            break;
-          }
-        }
-      }
-    }
-    if (!maybe_marked) {
-      continue;
-    }
-
-    int marked_inside = 0;
-    for (int jj = j0; jj <= j1; ++jj) {
-      for (int ii = i0; ii <= i1; ++ii) {
-        const size_t id = static_cast<size_t>(ii + jj * vehicle_scan_nx_);
-        if (vehicle_scan_grid_[id] != kOcc) {
-          continue;
-        }
-        const double cx = (vehicle_scan_origin_ix_ + ii + 0.5) * res;
-        const double cy = (vehicle_scan_origin_iy_ + jj + 0.5) * res;
-        if (pointInPolygonXY(cx, cy, verts)) {
-          ++marked_inside;
-        }
-      }
-    }
-
-    const bool fill_all = (marked_inside >= fill_thr);
-    for (int jj = j0; jj <= j1; ++jj) {
-      for (int ii = i0; ii <= i1; ++ii) {
-        const double cx = (vehicle_scan_origin_ix_ + ii + 0.5) * res;
-        const double cy = (vehicle_scan_origin_iy_ + jj + 0.5) * res;
-        if (!pointInPolygonXY(cx, cy, verts)) {
-          continue;
-        }
-        const size_t id = static_cast<size_t>(ii + jj * vehicle_scan_nx_);
-        if (fill_all) {
-          vehicle_scan_grid_[id] = kOcc;
-          vehicle_scan_stale_[id] = 0;
-          vehicle_scan_touched_[id] = 1;
-        } else {
-          if (vehicle_scan_grid_[id] == kOcc) {
-            vehicle_scan_stale_[id] = 0;
-            vehicle_scan_touched_[id] = 1;
-          }
-        }
-      }
+      // Retry this pending frame while it is fresh, without refreshing its observation time.
+      RCLCPP_DEBUG_THROTTLE(logger_, *clock_, 2000,
+        "vehicle scan: TF %s<-%s: %s", cfg_->map_frame.c_str(), cloud->header.frame_id.c_str(), ex.what());
+      return;
     }
   }
-  }  // if (obstacles)
-
-  // --- Decay ---
-  const int max_stale = std::max(1, cfg_->obstacles.vehicle_scan_max_stale_cycles);
-  for (size_t i = 0; i < vehicle_scan_grid_.size(); ++i) {
-    if (vehicle_scan_grid_[i] != kOcc) {
-      continue;
-    }
-    if (vehicle_scan_touched_[i] == 0) {
-      if (vehicle_scan_stale_[i] < 255) {
-        vehicle_scan_stale_[i]++;
-      }
-      if (vehicle_scan_stale_[i] > static_cast<uint8_t>(max_stale)) {
-        vehicle_scan_grid_[i] = kFree;
-      }
-    } else {
-      vehicle_scan_stale_[i] = 0;
+  vehicle_scan_processed_sequence_ = sequence;
+  sensor_msgs::PointCloud2ConstIterator<float> x(cloud_map, "x");
+  sensor_msgs::PointCloud2ConstIterator<float> y(cloud_map, "y");
+  for (; x != x.end(); ++x, ++y) {
+    const double mx = *x, my = *y;
+    if (!std::isfinite(mx) || !std::isfinite(my)) continue;
+    // Bound coordinates before conversion to integer, also avoiding overflow for distant points.
+    const double gx = std::floor(mx / res) - origin_ix;
+    const double gy = std::floor(my / res) - origin_iy;
+    if (gx >= 0 && gx < nx && gy >= 0 && gy < ny) {
+      const size_t id = static_cast<size_t>(gx) + static_cast<size_t>(gy) * nx;
+      vehicle_scan_grid_[id] = kOcc;
+      vehicle_scan_last_seen_ns_[id] = std::max(vehicle_scan_last_seen_ns_[id], observed_ns);
     }
   }
+}
+
+void TebLocalPlannerROS::prepareVehicleScanObstacles()
+{
+  vehicle_scan_obstacles_.clear();
+  if (!cfg_->obstacles.enable_vehicle_scan_grid) return;
+  updateVehicleScanOccupancyGrid();
+  buildVehicleScanInflatedHullObstacles();
+  if (cfg_->obstacles.publish_vehicle_scan_grid) publishVehicleScanOccupancyGrid();
 }
 
 void TebLocalPlannerROS::appendVehicleScanInflatedHullObstacles()
 {
+  obstacles_.insert(obstacles_.end(), vehicle_scan_obstacles_.begin(), vehicle_scan_obstacles_.end());
+}
+
+void TebLocalPlannerROS::buildVehicleScanInflatedHullObstacles()
+{
+  vehicle_scan_obstacles_.clear();
   if (!vehicle_scan_grid_ready_ || vehicle_scan_nx_ <= 0 || vehicle_scan_ny_ <= 0) {
     return;
   }
   const double res = cfg_->obstacles.vehicle_scan_grid_resolution;
-  const double inflation = cfg_->obstacles.vehicle_scan_hull_inflation;
+  const double margin = std::max(0.0, cfg_->obstacles.vehicle_hull_margin_m);
   const int nx = vehicle_scan_nx_;
   const int ny = vehicle_scan_ny_;
+
+  const bool publish_debug =
+    cfg_->obstacles.publish_vehicle_hull_debug && vehicle_hull_debug_pub_;
+  visualization_msgs::msg::MarkerArray debug_markers;
+  if (publish_debug) {
+    visualization_msgs::msg::Marker clear;
+    clear.header.frame_id = cfg_->map_frame;
+    clear.header.stamp = clock_->now();
+    clear.action = visualization_msgs::msg::Marker::DELETEALL;
+    debug_markers.markers.push_back(clear);
+  }
+  int cluster_id = 0;
+  const auto add_outline = [&](const std::vector<Eigen::Vector2d>& vertices,
+                               const char* marker_ns, int id,
+                               float red, float green, float blue) {
+    if (!publish_debug || vertices.empty()) {
+      return;
+    }
+    visualization_msgs::msg::Marker marker;
+    marker.header.frame_id = cfg_->map_frame;
+    marker.header.stamp = clock_->now();
+    marker.ns = marker_ns;
+    marker.id = id;
+    marker.type = visualization_msgs::msg::Marker::LINE_STRIP;
+    marker.action = visualization_msgs::msg::Marker::ADD;
+    marker.pose.orientation.w = 1.0;
+    marker.scale.x = 0.05;
+    marker.color.r = red;
+    marker.color.g = green;
+    marker.color.b = blue;
+    marker.color.a = 1.0;
+    marker.lifetime = rclcpp::Duration::from_seconds(0.5);
+    for (const auto& vertex : vertices) {
+      geometry_msgs::msg::Point point;
+      point.x = vertex.x();
+      point.y = vertex.y();
+      point.z = 0.05;
+      marker.points.push_back(point);
+    }
+    marker.points.push_back(marker.points.front());
+    debug_markers.markers.push_back(std::move(marker));
+  };
 
   const int di[8] = {-1, 0, 1, -1, 1, -1, 0, 1};
   const int dj[8] = {-1, -1, -1, 0, 0, 1, 1, 1};
@@ -401,9 +349,15 @@ void TebLocalPlannerROS::appendVehicleScanInflatedHullObstacles()
         continue;
       }
       if (cluster_pts.size() == 1) {
-        const double r = std::max(res * 0.5 + inflation, inflation + 0.01);
-        obstacles_.push_back(ObstaclePtr(
+        const double raw_radius = res * 0.5;
+        const double r = raw_radius + margin;
+        vehicle_scan_obstacles_.push_back(ObstaclePtr(
           new CircularObstacle(cluster_pts[0].x(), cluster_pts[0].y(), r)));
+        vehicle_scan_obstacles_.back()->setVehicleObstacle();
+        add_outline(circleOutline(cluster_pts[0], raw_radius),
+          "vehicle_hull_raw", cluster_id, 0.0f, 0.8f, 1.0f);
+        add_outline(circleOutline(cluster_pts[0], r),
+          "vehicle_hull_margin", cluster_id++, 1.0f, 0.45f, 0.0f);
         continue;
       }
       if (cluster_pts.size() == 2) {
@@ -412,8 +366,14 @@ void TebLocalPlannerROS::appendVehicleScanInflatedHullObstacles()
         const double midx = 0.5 * (a.x() + b.x());
         const double midy = 0.5 * (a.y() + b.y());
         const double half_len = 0.5 * (a - b).norm();
-        const double r = half_len + inflation;
-        obstacles_.push_back(ObstaclePtr(new CircularObstacle(midx, midy, r)));
+        const double r = half_len + margin;
+        vehicle_scan_obstacles_.push_back(ObstaclePtr(new CircularObstacle(midx, midy, r)));
+        vehicle_scan_obstacles_.back()->setVehicleObstacle();
+        const Eigen::Vector2d center(midx, midy);
+        add_outline(circleOutline(center, half_len),
+          "vehicle_hull_raw", cluster_id, 0.0f, 0.8f, 1.0f);
+        add_outline(circleOutline(center, r),
+          "vehicle_hull_margin", cluster_id++, 1.0f, 0.45f, 0.0f);
         continue;
       }
 
@@ -421,15 +381,24 @@ void TebLocalPlannerROS::appendVehicleScanInflatedHullObstacles()
       if (hull.size() < 3) {
         continue;
       }
-      inflateHullRadially(hull, inflation);
+      const std::vector<Eigen::Vector2d> raw_hull = hull;
+      hull = expandConvexHull(hull, margin);
 
       PolygonObstacle* polyobst = new PolygonObstacle();
       for (const auto& v : hull) {
         polyobst->pushBackVertex(v.x(), v.y());
       }
       polyobst->finalizePolygon();
-      obstacles_.push_back(ObstaclePtr(polyobst));
+      polyobst->setVehicleObstacle();
+      vehicle_scan_obstacles_.push_back(ObstaclePtr(polyobst));
+      add_outline(raw_hull, "vehicle_hull_raw", cluster_id,
+        0.0f, 0.8f, 1.0f);
+      add_outline(hull, "vehicle_hull_margin", cluster_id++,
+        1.0f, 0.45f, 0.0f);
     }
+  }
+  if (publish_debug) {
+    vehicle_hull_debug_pub_->publish(debug_markers);
   }
 }
 

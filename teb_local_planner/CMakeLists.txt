@@ -127,6 +127,7 @@ add_library(teb_local_planner SHARED
    src/teb_rotation.cpp
    src/teb_corner_collision_debug.cpp
    src/vehicle_scan_grid.cpp
+   src/vehicle_goal_search.cpp
    src/front_scan_protrusion.cpp
    src/wall_protrusion_check.cpp
    src/graph_search.cpp
@@ -235,6 +236,9 @@ pluginlib_export_plugin_description_file(nav2_core teb_local_planner_plugin.xml)
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   set(_split_module_tests
+    teb_vehicle_goal_search_test
+    teb_vehicle_scan_grid_test
+    teb_vehicle_obstacle_test
     teb_plan_window_test
     teb_obstacle_update_test
     teb_edge_line_update_test

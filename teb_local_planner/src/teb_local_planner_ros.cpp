@@ -387,7 +387,12 @@ using detail::normalizeEdgeModeEnv;
       vehicle_scan_grid_pub_ = node->create_publisher<nav_msgs::msg::OccupancyGrid>(
         cfg_->obstacles.vehicle_scan_grid_topic, grid_qos);
       RCLCPP_INFO(logger_, "TEB 创建 /teb_vehicle_scan_grid 话题");
+    vehicle_hull_debug_pub_ =
+      node->create_publisher<visualization_msgs::msg::MarkerArray>(
+        "teb_vehicle_hull_markers", 1);
     }
+    vehicle_goal_search_debug_pub_ = node->create_publisher<visualization_msgs::msg::MarkerArray>(
+      "teb_vehicle_goal_search_markers", 1);
     // setup callback for line center points (WALL / CURB / Reference / fusion modes via USE_CURB_OR_WALL)
     if (cfg_->optim.weight_wall_line_dist > 0.0 && detail::useCurbOrWallEnv() != nullptr) {
       const std::string normalized_wall_or_curb_edge_mode_string =
@@ -942,6 +947,9 @@ void TebLocalPlannerROS::configure(
   // Apply external speed limit (if any) before planning
 
 
+  // Freeze vehicle geometry before goal selection; later optimization uses the same objects.
+  prepareVehicleScanObstacles();
+
   // Transform global plan to the frame of interest (w.r.t. the local costmap)
   std::vector<geometry_msgs::msg::PoseStamped> transformed_plan;
   int goal_idx;
@@ -953,6 +961,10 @@ void TebLocalPlannerROS::configure(
                           transformed_plan, &goal_idx, &tf_plan_to_global,
                           &prune_row_from_idx, &prune_row_to_idx, &path_key_points))
   {
+    if (vehicle_goal_search_debug_.reason == "no_safe_terminal") {
+      planner_->clearPlanner();
+      throw nav2_core::PlannerException("No vehicle-free local goal within the bounded path search");
+    }
     throw nav2_core::PlannerException(
       std::string("Could not transform the global plan to the frame of the controller")
     );
@@ -1328,6 +1340,16 @@ void TebLocalPlannerROS::configure(
      robot_goal_.theta() = tf2::getYaw(goal_point.pose.orientation);
    }
  
+   if (!vehicleGoalPoseFree(transformed_plan.back())) {
+     vehicle_goal_search_debug_.success = false;
+     vehicle_goal_search_debug_.reason = "final_footprint_or_yaw_changed";
+     vehicle_goal_search_debug_.selected_pose = transformed_plan.back().pose;
+     vehicle_goal_search_debug_.selected_distance = vehicleGoalSignedDistance(transformed_plan.back());
+     publishVehicleGoalSearchDebug();
+     planner_->clearPlanner();
+     throw nav2_core::PlannerException("Vehicle goal became occupied after footprint/orientation update");
+   }
+
    // overwrite/update start of the transformed plan with the actual robot position (allows using the plan as initial trajectory)
    if (transformed_plan.size()==1) // plan only contains the goal
    {
@@ -1346,6 +1368,8 @@ void TebLocalPlannerROS::configure(
      updateObstacleContainerWithCostmap();
    }
    
+   appendVehicleScanInflatedHullObstacles();
+
    // also consider custom obstacles (must be called after other updates, since the container is not cleared)
    updateObstacleContainerWithCustomObstacles();
 
@@ -1983,6 +2007,8 @@ void TebLocalPlannerROS::speedLimitCallback(const std_msgs::msg::Float64::ConstS
    global_footprint_client_.reset();
    backward_mode_pub_.reset();
    safe_terminal_marker_pub_.reset();
+   vehicle_goal_search_debug_pub_.reset();
+   vehicle_scan_obstacles_.clear();
    occupied_goal_stop_marker_pub_.reset();
    occupied_goal_braking_path_pub_.reset();
    occupied_goal_braking_trajectory_pub_.reset();

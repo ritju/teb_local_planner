@@ -153,8 +153,9 @@ public:
     double transformed_plan_collision_pose_safe_distance_back;
     //!< 车到本行降级终点（safe_idx）的沿路径/欧氏距离小于该值则视为已到达，剔除本行剩余（含该点）[m]；<=0 关闭到达删行
     double transformed_plan_row_terminal_arrive_distance;
-    //!< transformGlobalPlan: 窗长上限与本行尾搜弯弧长 = 该倍数 × max(代价图全宽, 全高) [m]；<=0 不按图幅限制
+    //!< 正常窗长图幅上限；关闭车辆图时也用于行尾搜索 = 倍数 × max(局部图全宽, 全高)；<=0 不限
     double transform_global_plan_costmap_span_scale;
+    double transform_global_plan_search_margin_m; //!< 车辆终点搜索：两种栅格最大完整宽高 + 该余量 [m]，允许负值
     //!< transformGlobalPlan: max cumulative path length from plan[0] while searching for the pose closest to the robot [m]; <=0 = no limit (entire plan)
     double transform_global_plan_closest_search_max_accum_dist; //!< 搜索“距机器人最近路径点”的累计长度上限 [m]
     //!< transformGlobalPlan: 若末端路径点在局部代价地图上 footprint 碰撞，在全局路径(plan 系)上以该值为半宽做网格偏移搜索可调位姿 [m]；<=0 关闭微调
@@ -265,15 +266,18 @@ public:
     double obstacle_proximity_ratio_max_vel; //!< Ratio of the maximum velocities used as an upper bound when reducing the speed due to the proximity to a static obstacles
     double obstacle_proximity_lower_bound; //!< Distance to a static obstacle for which the velocity should be lower
     double obstacle_proximity_upper_bound; //!< Distance to a static obstacle for which the velocity should be higher
-    //!< 车身激光 + converter 多边形维护的滚动栅格，输出凸包膨胀障碍（map 系对齐）
-    bool enable_vehicle_scan_grid; //!< 是否启用车身激光 + converter 多边形滚动栅格
+    //!< 车辆点云维护的滚动栅格，按观测时间过期，输出外扩凸包（map 系对齐）
+    bool enable_vehicle_scan_grid; //!< 是否启用车辆点云滚动栅格
     std::string vehicle_scan_topic; //!< 车身点云话题
     double vehicle_scan_grid_resolution; //!< 滚动栅格分辨率
     double vehicle_scan_grid_width; //!< 滚动栅格宽度
     double vehicle_scan_grid_height; //!< 滚动栅格高度
-    int vehicle_scan_polygon_fill_threshold; //!< 多边形内已为 0 的格数超过此绝对值则整多边形填 0
-    int vehicle_scan_max_stale_cycles; //!< 连续未刷新的占据格恢复为自由（周期数）
-    double vehicle_scan_hull_inflation; //!< 凸包沿顶点外法向膨胀（m） 
+    double vehicle_scan_cache_time_s; //!< 车辆占据格从最后观测时刻起保留的时间 [s]，必须有限且 >0
+    double vehicle_hull_margin_m; //!< 车辆占据轮廓向外扩张距离 [m]
+    bool publish_vehicle_goal_search_debug; //!< 发布原终点/候选/选中终点 MarkerArray
+    double vehicle_goal_search_debug_log_interval; //!< 终点搜索日志间隔 [s]，<=0 关闭
+    bool publish_vehicle_hull_debug; //!< 发布原始与外扩车辆轮廓 MarkerArray
+    double vehicle_obstacle_debug_log_interval; //!< 车辆建边/代价/穿透诊断日志间隔 [s]，<=0 关闭日志
     bool publish_vehicle_scan_grid; //!< 是否发布滚动栅格
     std::string vehicle_scan_grid_topic; //!< 滚动栅格话题
   } obstacles; //!< Obstacle related parameters
@@ -590,6 +594,7 @@ public:
     trajectory.transformed_plan_collision_pose_safe_distance_back = 1.0;
     trajectory.transformed_plan_row_terminal_arrive_distance = 1.0;
     trajectory.transform_global_plan_costmap_span_scale = 1.0;
+    trajectory.transform_global_plan_search_margin_m = 0.0;
     trajectory.transform_global_plan_closest_search_max_accum_dist = 0.0;
     trajectory.transform_global_plan_goal_occupied_tolerance = 1.0;
     trajectory.transform_global_plan_goal_search_resolution = 0.2;
@@ -681,9 +686,12 @@ public:
     obstacles.vehicle_scan_grid_resolution = 0.2;
     obstacles.vehicle_scan_grid_width = 10.0;
     obstacles.vehicle_scan_grid_height = 10.0;
-    obstacles.vehicle_scan_polygon_fill_threshold = 10;
-    obstacles.vehicle_scan_max_stale_cycles = 10;
-    obstacles.vehicle_scan_hull_inflation = 1.5;
+    obstacles.vehicle_scan_cache_time_s = 0.5;
+    obstacles.vehicle_hull_margin_m = 0.5;
+    obstacles.publish_vehicle_hull_debug = true;
+    obstacles.publish_vehicle_goal_search_debug = true;
+    obstacles.vehicle_goal_search_debug_log_interval = 1.0;
+    obstacles.vehicle_obstacle_debug_log_interval = 1.0;
     obstacles.publish_vehicle_scan_grid = false;
     obstacles.vehicle_scan_grid_topic = "/teb_vehicle_scan_grid";
 

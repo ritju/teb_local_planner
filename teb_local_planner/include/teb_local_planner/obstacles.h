@@ -67,7 +67,7 @@ public:
   /**
     * @brief Default constructor of the abstract obstacle class
     */
-  Obstacle() : dynamic_(false), wall_guide_(false), centroid_velocity_(Eigen::Vector2d::Zero())
+  Obstacle() : dynamic_(false), wall_guide_(false), vehicle_obstacle_(false), centroid_velocity_(Eigen::Vector2d::Zero())
   {
   }
   
@@ -205,6 +205,10 @@ public:
     */
   bool isWallGuide() const { return wall_guide_; }
 
+  // Only scan-derived vehicle hulls use solid, signed geometry and the vehicle veto.
+  void setVehicleObstacle(bool vehicle = true) { vehicle_obstacle_ = vehicle; }
+  bool isVehicleObstacle() const { return vehicle_obstacle_; }
+
   /**
     * @brief Set the 2d velocity (vx, vy) of the obstacle w.r.t to the centroid
     * @remarks Setting the velocity using this function marks the obstacle as dynamic (@see isDynamic)
@@ -290,6 +294,7 @@ protected:
 	   
   bool dynamic_; //!< Store flag if obstacle is dynamic (resp. a moving obstacle)
   bool wall_guide_; //!< True if this obstacle is a wall-following guide (skip normal obstacle edges)
+  bool vehicle_obstacle_; //!< Scan-derived vehicle contour, including small-cluster circles
   Eigen::Vector2d centroid_velocity_; //!< Store the corresponding velocity (vx, vy) of the centroid (zero, if _dynamic is \c true)
   
 public:	
@@ -521,7 +526,9 @@ public:
   // implements getMinimumDistance() of the base class
   virtual double getMinimumDistance(const Point2dContainer& polygon) const
   {
-    return distance_point_to_polygon_2d(pos_, polygon) - radius_;
+    return (isVehicleObstacle() && polygon.size() >= 3 ?
+      signed_distance_convex_polygons_2d(Point2dContainer{pos_}, polygon) :
+      distance_point_to_polygon_2d(pos_, polygon)) - radius_;
   }
 
   // implements getMinimumDistanceVec() of the base class
@@ -545,7 +552,10 @@ public:
   // implements getMinimumSpatioTemporalDistance() of the base class
   virtual double getMinimumSpatioTemporalDistance(const Point2dContainer& polygon, double t) const
   {
-    return distance_point_to_polygon_2d(pos_ + t*centroid_velocity_, polygon) - radius_;
+    const Eigen::Vector2d position = pos_ + t * centroid_velocity_;
+    return (isVehicleObstacle() && polygon.size() >= 3 ?
+      signed_distance_convex_polygons_2d(Point2dContainer{position}, polygon) :
+      distance_point_to_polygon_2d(position, polygon)) - radius_;
   }
 
   // implements predictCentroidConstantVelocity() of the base class
@@ -975,19 +985,22 @@ public:
   // implements getMinimumDistance() of the base class
   virtual double getMinimumDistance(const Eigen::Vector2d& position) const
   {
-    return distance_point_to_polygon_2d(position, vertices_);
+    return isVehicleObstacle() ? signed_distance_convex_polygons_2d(Point2dContainer{position}, vertices_) :
+      distance_point_to_polygon_2d(position, vertices_);
   }
   
   // implements getMinimumDistance() of the base class
   virtual double getMinimumDistance(const Eigen::Vector2d& line_start, const Eigen::Vector2d& line_end) const
   {
-    return distance_segment_to_polygon_2d(line_start, line_end, vertices_);
+    return isVehicleObstacle() ? signed_distance_convex_polygons_2d(Point2dContainer{line_start, line_end}, vertices_) :
+      distance_segment_to_polygon_2d(line_start, line_end, vertices_);
   }
 
   // implements getMinimumDistance() of the base class
   virtual double getMinimumDistance(const Point2dContainer& polygon) const
   {
-    return distance_polygon_to_polygon_2d(polygon, vertices_);
+    return isVehicleObstacle() ? signed_distance_convex_polygons_2d(polygon, vertices_) :
+      distance_polygon_to_polygon_2d(polygon, vertices_);
   }
   
   // implements getMinimumDistanceVec() of the base class
@@ -998,7 +1011,8 @@ public:
   {
     Point2dContainer pred_vertices;
     predictVertices(t, pred_vertices);
-    return distance_point_to_polygon_2d(position, pred_vertices);
+    return isVehicleObstacle() ? signed_distance_convex_polygons_2d(Point2dContainer{position}, pred_vertices) :
+      distance_point_to_polygon_2d(position, pred_vertices);
   }
 
   // implements getMinimumSpatioTemporalDistance() of the base class
@@ -1006,7 +1020,8 @@ public:
   {
     Point2dContainer pred_vertices;
     predictVertices(t, pred_vertices);
-    return distance_segment_to_polygon_2d(line_start, line_end, pred_vertices);
+    return isVehicleObstacle() ? signed_distance_convex_polygons_2d(Point2dContainer{line_start, line_end}, pred_vertices) :
+      distance_segment_to_polygon_2d(line_start, line_end, pred_vertices);
   }
 
   // implements getMinimumSpatioTemporalDistance() of the base class
@@ -1014,7 +1029,8 @@ public:
   {
     Point2dContainer pred_vertices;
     predictVertices(t, pred_vertices);
-    return distance_polygon_to_polygon_2d(polygon, pred_vertices);
+    return isVehicleObstacle() ? signed_distance_convex_polygons_2d(polygon, pred_vertices) :
+      distance_polygon_to_polygon_2d(polygon, pred_vertices);
   }
 
   virtual void predictVertices(double t, Point2dContainer& pred_vertices) const
