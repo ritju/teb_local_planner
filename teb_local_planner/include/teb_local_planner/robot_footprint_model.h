@@ -109,6 +109,9 @@ public:
    */
   virtual double getInscribedRadius() = 0;
 
+  // Upper bound on rotation-induced point motion for swept vehicle collision checks.
+  virtual double getCircumscribedRadius() const { return HUGE_VAL; }
+
 	
 
 public:	
@@ -172,6 +175,11 @@ public:
    * @brief Compute the inscribed radius of the footprint model
    * @return inscribed radius
    */
+  double getCircumscribedRadius() const override
+  {
+    return 0.0;
+  }
+
   virtual double getInscribedRadius() {return 0.0;}
 
 };
@@ -249,6 +257,11 @@ public:
    * @brief Compute the inscribed radius of the footprint model
    * @return inscribed radius
    */
+  double getCircumscribedRadius() const override
+  {
+    return std::abs(radius_);
+  }
+
   virtual double getInscribedRadius() {return radius_;}
 
 private:
@@ -362,6 +375,12 @@ public:
    * @brief Compute the inscribed radius of the footprint model
    * @return inscribed radius
    */
+  double getCircumscribedRadius() const override
+  {
+    return std::max(std::abs(front_offset_) + std::abs(front_radius_),
+      std::abs(rear_offset_) + std::abs(rear_radius_));
+  }
+
   virtual double getInscribedRadius() 
   {
       double min_longitudinal = std::min(rear_offset_ + rear_radius_, front_offset_ + front_radius_);
@@ -501,6 +520,11 @@ public:
    * @brief Compute the inscribed radius of the footprint model
    * @return inscribed radius
    */
+  double getCircumscribedRadius() const override
+  {
+    return std::max(line_start_.norm(), line_end_.norm());
+  }
+
   virtual double getInscribedRadius() 
   {
       return 0.0; // lateral distance = 0.0
@@ -631,6 +655,13 @@ public:
    * @brief Compute the inscribed radius of the footprint model
    * @return inscribed radius
    */
+  double getCircumscribedRadius() const override
+  {
+    double radius = 0.0;
+    for (const auto& v : vertices_) radius = std::max(radius, v.norm());
+    return radius;
+  }
+
   virtual double getInscribedRadius() 
   {
      double min_dist = std::numeric_limits<double>::max();

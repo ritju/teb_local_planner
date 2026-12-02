@@ -159,9 +159,12 @@
         vehicle_scan_grid_resolution: 0.2 # 维护车辆栅格地图分辨率
         vehicle_scan_grid_width: 10.0 # 维护车辆栅格地图宽度
         vehicle_scan_grid_height: 10.0 # 维护车辆栅格地图长度
-        vehicle_scan_polygon_fill_threshold: 10 # 维护车辆栅格地图填充阈值
-        vehicle_scan_max_stale_cycles: 10 # 维护车辆栅格地图最大过期周期
-        vehicle_scan_hull_inflation: 1.5 # 维护车辆栅格地图凸包膨胀距离
+        vehicle_scan_cache_time_s: 0.5 # 车辆占据格缓存时间 [s]，必须 >0；新观测才刷新
+        vehicle_hull_margin_m: 0.5 # 车辆轮廓向外扩张距离（米）
+        publish_vehicle_hull_debug: true # 发布原始和外扩车辆轮廓 MarkerArray
+        publish_vehicle_goal_search_debug: true # 发布终点搜索 MarkerArray
+        vehicle_goal_search_debug_log_interval: 1.0 # 终点搜索日志间隔 [s]，<=0 关闭日志
+        vehicle_obstacle_debug_log_interval: 1.0 # 车辆建边/残差/穿透日志间隔 [s]；<=0 关闭日志
         publish_vehicle_scan_grid: false # 是否发布维护车辆栅格地图
         vehicle_scan_grid_topic: "/teb_vehicle_scan_grid" # 维护车辆栅格地图话题
         # 前2D激光雷达侵占距离检查
@@ -189,7 +192,8 @@
         rough_global_plan_prune_max_accum_dist: 50.0
 
         transform_global_plan_closest_search_max_accum_dist: 2.0
-        transform_global_plan_costmap_span_scale: 2.0  # plan-length cap & row-end search = scale * max(costmap full x,y) [m]; <=0 disables
+        transform_global_plan_costmap_span_scale: 1.0  # 正常窗长图幅上限；关闭车辆图时也用于行尾搜索；<=0 不限
+        transform_global_plan_search_margin_m: 0.0 # 车辆终点搜索：两图最大完整宽高 + 余量 [m]；正扩负缩
         transformed_plan_collision_pose_to_end_distance: 4.0
         transformed_plan_collision_pose_safe_distance_front: 0.2  # fallback: min along-path gap if terminal is behind occupied [m]
         transformed_plan_collision_pose_safe_distance_back: 1.0  # fallback: min along-path gap if terminal is past occupied [m]

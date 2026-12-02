@@ -497,15 +497,26 @@
     const std::string& map_frame,
     const WallMonitorCorridor* monitor_corridor);
 
-  /**
-   * @brief 维护车身激光 + converter 多边形滚动栅格（map 对齐）；OccupancyGrid 在 updateObstacleContainerWithCostmapConverter 末尾发布
-   * @param obstacles 可为空指针：仅做点云、窗口重映射与衰减，不融合 converter 多边形
-   */
-  void updateVehicleScanOccupancyGrid(
-    const costmap_converter::ObstacleArrayConstPtr& obstacles,
-    const std::string& obstacles_frame_id);
+  /** Maintain a map-aligned vehicle-only grid, expiring hits by observation time. */
+  void updateVehicleScanOccupancyGrid();
 
+  void prepareVehicleScanObstacles();
+  void buildVehicleScanInflatedHullObstacles();
   void appendVehicleScanInflatedHullObstacles();
+  double vehicleGoalSignedDistance(const geometry_msgs::msg::PoseStamped& pose) const;
+  bool vehicleGoalPoseFree(const geometry_msgs::msg::PoseStamped& pose) const;
+
+  struct VehicleGoalSearchDebug
+  {
+    std::string frame_id, reason;
+    int original_idx{-1}, selected_idx{-1}, limit_idx{-1};
+    double search_limit{0.0}, raw_limit{0.0}, selected_distance{HUGE_VAL};
+    geometry_msgs::msg::Pose original_pose, selected_pose;
+    std::vector<geometry_msgs::msg::Point> search_path, vehicle_rejected, costmap_rejected;
+    bool success{false};
+  } vehicle_goal_search_debug_;
+  visualization_msgs::msg::MarkerArray buildVehicleGoalSearchMarkers() const;
+  void publishVehicleGoalSearchDebug();
 
   void publishVehicleScanOccupancyGrid();
    
@@ -830,14 +841,23 @@
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr vehicle_scan_cloud_sub_;
   rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr front_scan_sub_;
   rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr vehicle_scan_grid_pub_;
+  rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr vehicle_hull_debug_pub_;
+  rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr vehicle_goal_search_debug_pub_;
+  int64_t last_vehicle_goal_search_log_ns_{-1};
+  std::string last_vehicle_goal_search_log_reason_;
   std::mutex vehicle_scan_cloud_mutex_;
   std::mutex front_scan_mutex_;
-  sensor_msgs::msg::PointCloud2::SharedPtr latest_vehicle_cloud_;
+  sensor_msgs::msg::PointCloud2::ConstSharedPtr latest_vehicle_cloud_;
+  int64_t latest_vehicle_cloud_received_ns_{0};
+  uint64_t latest_vehicle_cloud_sequence_{0};
+  uint64_t vehicle_scan_processed_sequence_{0};
   sensor_msgs::msg::LaserScan::SharedPtr latest_front_scan_;
   //!< 滚动栅格：255 自由，0 车相关占据；全局格索引 (ix,iy) 对齐 map
+  ObstContainer vehicle_scan_obstacles_;  //!< Immutable geometry within one control cycle
   std::vector<uint8_t> vehicle_scan_grid_;
-  std::vector<uint8_t> vehicle_scan_stale_;
-  std::vector<uint8_t> vehicle_scan_touched_;
+  std::vector<int64_t> vehicle_scan_last_seen_ns_;
+  int64_t vehicle_scan_last_update_ns_{-1};
+  double vehicle_scan_cached_resolution_{0.0};
   int vehicle_scan_origin_ix_{0};
   int vehicle_scan_origin_iy_{0};
   int vehicle_scan_nx_{0};
@@ -1053,6 +1073,7 @@
   rclcpp::Time occupied_goal_near_hold_since_{0};
   mutable rclcpp::Time occupied_goal_near_clear_since_{0};
   bool occupied_goal_clear_active_{false};
+  bool occupied_goal_vehicle_blocked_{false};
   std::vector<geometry_msgs::msg::Point> occupied_goal_blocking_cells_;
   std::vector<geometry_msgs::msg::PoseStamped> major_arc_plan_;
   bool major_arc_active_{false};

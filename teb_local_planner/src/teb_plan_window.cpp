@@ -1,6 +1,6 @@
 /*********************************************************************
  * teb_plan_window.cpp
- * Split from teb_local_planner_ros.cpp. Behavior unchanged.
+ * Global-plan window, combined costmap/vehicle terminal checks and row handling.
  *********************************************************************/
 #include "teb_local_planner/teb_local_planner_ros.h"
 
@@ -490,6 +490,8 @@ bool TebLocalPlannerROS::transformGlobalPlan(const std::vector<geometry_msgs::ms
  
  
    transformed_plan.clear();
+   vehicle_goal_search_debug_ = VehicleGoalSearchDebug();
+   vehicle_goal_search_debug_.frame_id = global_frame;
  
    try 
    {
@@ -607,26 +609,46 @@ bool TebLocalPlannerROS::transformGlobalPlan(const std::vector<geometry_msgs::ms
     const double span_scale =
       cfg_->trajectory.transform_global_plan_costmap_span_scale;
     const bool has_span_limit = span_scale > 1e-9;
-    const double arc_limit = has_span_limit
+    const double normal_arc_limit = has_span_limit
       ? (span_scale * costmap_span)
       : std::numeric_limits<double>::infinity();
-    const double corner_search_arc = has_span_limit ? arc_limit : -1.0;
+    double clip_length = max_plan_length;
+    if (has_span_limit) {
+      clip_length = clip_length > 1e-9 ? std::min(clip_length, normal_arc_limit) : normal_arc_limit;
+    }
+    double arc_limit = normal_arc_limit;
+    if (cfg_->obstacles.enable_vehicle_scan_grid) {
+      const double vehicle_width = vehicle_scan_grid_ready_ ?
+        vehicle_scan_nx_ * vehicle_scan_cached_resolution_ : cfg_->obstacles.vehicle_scan_grid_width;
+      const double vehicle_height = vehicle_scan_grid_ready_ ?
+        vehicle_scan_ny_ * vehicle_scan_cached_resolution_ : cfg_->obstacles.vehicle_scan_grid_height;
+      const double base = std::max(costmap_span, std::max(vehicle_width, vehicle_height));
+      vehicle_goal_search_debug_.raw_limit = base + cfg_->trajectory.transform_global_plan_search_margin_m;
+      // A negative margin cannot truncate the ordinary lookahead or yield an empty search.
+      arc_limit = std::max(std::max(0.001, max_plan_length), vehicle_goal_search_debug_.raw_limit);
+    }
+    const double corner_search_arc = std::isfinite(arc_limit) ? arc_limit : -1.0;
+    vehicle_goal_search_debug_.search_limit = arc_limit;
 
     const int corner_idx = findFirstSharpCornerIdx(
       global_plan, segment_start_idx, corner_thresh_deg, corner_search_arc);
-    const int span_end_idx = lastIdxWithinArc(
-      global_plan, segment_start_idx, corner_search_arc);
-    const int row_end_idx = (corner_idx >= 0) ? corner_idx : span_end_idx;
-    const bool has_path_after_row = row_end_idx < global_goal_idx;
-
-    double clip_length = max_plan_length;
-    if (has_span_limit) {
-      if (clip_length > 1e-9) {
-        clip_length = std::min(clip_length, arc_limit);
-      } else {
-        clip_length = arc_limit;
+    int span_end_idx = segment_start_idx;
+    if (cfg_->obstacles.enable_vehicle_scan_grid) {
+      // Unlike the normal lookahead, a search bound must not include the first
+      // point beyond the limit, especially on a sparsely sampled global plan.
+      double arc = 0.0;
+      for (int j = segment_start_idx + 1; j < n_plan; ++j) {
+        arc += distance_points2d(planPoseAt(j - 1).pose.position, planPoseAt(j).pose.position);
+        if (arc > arc_limit + 1e-9) break;
+        span_end_idx = j;
       }
+    } else {
+      span_end_idx = lastIdxWithinArc(global_plan, segment_start_idx, corner_search_arc);
     }
+    const int row_end_idx = (corner_idx >= 0) ? std::min(corner_idx, span_end_idx) : span_end_idx;
+    const bool has_path_after_row = row_end_idx < global_goal_idx;
+    vehicle_goal_search_debug_.limit_idx = row_end_idx;
+
     const int path_lookahead_idx = lastIdxWithinArc(
       global_plan, segment_start_idx,
       (clip_length > 1e-9) ? clip_length : -1.0);
@@ -672,12 +694,37 @@ bool TebLocalPlannerROS::transformGlobalPlan(const std::vector<geometry_msgs::ms
           global_plan[static_cast<size_t>(j - 1)].pose.position,
           global_plan[static_cast<size_t>(j)].pose.position);
     }
+    // Cache only the bounded row plus a slot for an occupied global goal
+    // outside it, rather than allocate PoseStamped objects for the entire plan.
+    std::vector<geometry_msgs::msg::PoseStamped> candidate_poses(static_cast<size_t>(row_count) + 1);
+    std::vector<char> candidate_cached(candidate_poses.size(), 0);
+    auto candidate_pose = [&](int idx) -> const geometry_msgs::msg::PoseStamped& {
+      const size_t slot = idx == global_goal_idx ? static_cast<size_t>(row_count) :
+        static_cast<size_t>(idx - segment_start_idx);
+      if (!candidate_cached[slot]) {
+        tf2::doTransform(planPoseAt(idx), candidate_poses[slot], plan_to_global_transform);
+        if (cfg_->obstacles.enable_vehicle_scan_grid && cfg_->trajectory.global_plan_overwrite_orientation) {
+          tf2::Quaternion q;
+          q.setRPY(0, 0, estimateLocalGoalOrientation(global_plan, candidate_poses[slot], idx, plan_to_global_transform));
+          candidate_poses[slot].pose.orientation = tf2::toMsg(q);
+        }
+        candidate_cached[slot] = 1;
+      }
+      return candidate_poses[slot];
+    };
+    auto& goal_dbg = vehicle_goal_search_debug_;
+    goal_dbg.original_idx = lookahead_idx;
+    goal_dbg.original_pose = candidate_pose(lookahead_idx).pose;
+    std::vector<char> vehicle_blocked(occupied.size(), 0);
+    bool vehicle_search_failed = false;
+    bool goal_vehicle_blocked = false;
     bool goal_scanned = false;
     bool goal_has_visible_footprint = false;
     std::vector<geometry_msgs::msg::Point> goal_blocking_cells;
     auto scan_goal = [&]() {
       geometry_msgs::msg::PoseStamped goal;
-      tf2::doTransform(global_plan.back(), goal, plan_to_global_transform);
+      goal = candidate_pose(global_goal_idx);
+      goal_vehicle_blocked = !vehicleGoalPoseFree(goal);
       geometry_msgs::msg::Pose2D pose;
       pose.x = goal.pose.position.x;
       pose.y = goal.pose.position.y;
@@ -695,15 +742,31 @@ bool TebLocalPlannerROS::transformGlobalPlan(const std::vector<geometry_msgs::ms
       goal_scanned = true;
     };
     for (int j = segment_start_idx; j <= row_end_idx; ++j) {
+      const auto& candidate = candidate_pose(j);
+      const bool vehicle_hit = !vehicleGoalPoseFree(candidate);
+      vehicle_blocked[j - segment_start_idx] = vehicle_hit;
+      bool map_free;
       if (j == global_goal_idx) {
         scan_goal();
-        occupied[static_cast<size_t>(j - segment_start_idx)] = goal_blocking_cells.empty() ? 0 : 1;
+        map_free = goal_blocking_cells.empty();
+      } else if (cfg_->obstacles.enable_vehicle_scan_grid) {
+        geometry_msgs::msg::Pose2D pose;
+        pose.x = candidate.pose.position.x;
+        pose.y = candidate.pose.position.y;
+        pose.theta = tf2::getYaw(candidate.pose.orientation);
+        map_free = orientedFootprintNavigableOnPartialCostmap(pose,
+          dwb_critics::getOrientedFootprint(pose, lateralPaddedFootprintSpec()));
       } else {
-        occupied[static_cast<size_t>(j - segment_start_idx)] =
-          globalPlanPoseLateralPaddedFootprintFreeInControllerFrame(
-            planPoseAt(j), plan_to_global_transform) ? 0 : 1;
+        map_free = globalPlanPoseLateralPaddedFootprintFreeInControllerFrame(planPoseAt(j), plan_to_global_transform);
+      }
+      occupied[j - segment_start_idx] = !map_free || vehicle_hit;
+      if (cfg_->obstacles.enable_vehicle_scan_grid) {
+        goal_dbg.search_path.push_back(candidate.pose.position);
+        if (vehicle_hit) goal_dbg.vehicle_rejected.push_back(candidate.pose.position);
+        if (!map_free) goal_dbg.costmap_rejected.push_back(candidate.pose.position);
       }
     }
+    const bool vehicle_terminal_blocked = vehicle_blocked[lookahead_idx - segment_start_idx];
     auto row_pose_free = [&](const int idx) -> bool {
       if (idx < segment_start_idx || idx > row_end_idx) {
         return false;
@@ -761,7 +824,7 @@ bool TebLocalPlannerROS::transformGlobalPlan(const std::vector<geometry_msgs::ms
     };
 
 
-    if (occ_near_tail) {
+    if (occ_near_tail && !vehicle_terminal_blocked) {
       lock_mode = 2;
       const double row_arc =
         arc_from_start[static_cast<size_t>(row_end_idx - segment_start_idx)];
@@ -842,14 +905,14 @@ bool TebLocalPlannerROS::transformGlobalPlan(const std::vector<geometry_msgs::ms
       if (!row_pose_free(end_idx)) {
         int found_idx = -1;
         for (int j = end_idx + 1; j <= row_end_idx; ++j) {
-          if (row_pose_free(j)) {
+          if (vehicle_terminal_blocked ? candidate_is_safe(j) : row_pose_free(j)) {
             found_idx = j;
             break;
           }
         }
         if (found_idx < 0) {
           for (int j = end_idx - 1; j >= segment_start_idx; --j) {
-            if (row_pose_free(j)) {
+            if (vehicle_terminal_blocked ? candidate_is_safe(j) : row_pose_free(j)) {
               found_idx = j;
               break;
             }
@@ -863,15 +926,28 @@ bool TebLocalPlannerROS::transformGlobalPlan(const std::vector<geometry_msgs::ms
             cfg_ != nullptr ? cfg_->obstacles.min_obstacle_dist : 0.0);
           end_idx = found_idx;
         } else {
-          RCLCPP_WARN_THROTTLE(
-            logger_, *(clock_), 2000,
-            "transformGlobalPlan: 当前行 [%d,%d] 无侧向膨胀后的空闲终点，准备裁剪",
-            segment_start_idx, row_end_idx);
-          need_prune_remaining_row = true;
-          prune_include_start = has_path_after_row;
+          if (vehicle_terminal_blocked) {
+            RCLCPP_WARN_THROTTLE(
+              logger_, *(clock_), 2000,
+              "transformGlobalPlan: 车辆终点搜索 [%d,%d] 无安全终点，保留路径并拒绝本次规划",
+              segment_start_idx, row_end_idx);
+            vehicle_search_failed = true;
+          } else {
+            RCLCPP_WARN_THROTTLE(
+              logger_, *(clock_), 2000,
+              "transformGlobalPlan: 当前行 [%d,%d] 无侧向膨胀后的空闲终点，准备裁剪",
+              segment_start_idx, row_end_idx);
+            need_prune_remaining_row = true;
+            prune_include_start = has_path_after_row;
+          }
           end_idx = segment_start_idx;
         }
       }
+    }
+    // A temporary vehicle cannot cause coverage-row deletion.
+    if (!goal_dbg.vehicle_rejected.empty()) {
+      need_prune_remaining_row = false;
+      prune_include_start = false;
     }
 
     // Include any forward extension made by ordinary row/window logic. Gate
@@ -882,9 +958,10 @@ bool TebLocalPlannerROS::transformGlobalPlan(const std::vector<geometry_msgs::ms
     if (cfg_->trajectory.enable_occupied_goal_stop &&
         (window_contains_global_goal || occupied_goal_active_)) {
       if (!goal_scanned) {scan_goal();}
-      const bool original_goal_free = goal_blocking_cells.empty();
+      const bool original_goal_free = goal_blocking_cells.empty() && !goal_vehicle_blocked;
       if (!original_goal_free) {
         occupied_goal_active_ = true;
+        occupied_goal_vehicle_blocked_ = occupied_goal_vehicle_blocked_ || goal_vehicle_blocked;
         occupied_goal_clear_active_ = false;
         // Remember observed blockers, not the entire goal footprint. A blocker
         // leaving the rolling map must not masquerade as a cleared obstacle.
@@ -899,14 +976,15 @@ bool TebLocalPlannerROS::transformGlobalPlan(const std::vector<geometry_msgs::ms
           [&](const auto & a, const auto & b) {return key(a) == key(b);});
         occupied_goal_blocking_cells_.erase(end, occupied_goal_blocking_cells_.end());
       } else if (occupied_goal_active_) {
-        const bool observed_blockers_clear = goal_has_visible_footprint &&
-          !occupied_goal_blocking_cells_.empty() && std::all_of(
+        const bool observed_blockers_clear = !goal_vehicle_blocked &&
+          (occupied_goal_blocking_cells_.empty() ? occupied_goal_vehicle_blocked_ :
+          (goal_has_visible_footprint && std::all_of(
             occupied_goal_blocking_cells_.begin(), occupied_goal_blocking_cells_.end(),
             [&](const auto & point) {
               unsigned int x, y;
               return costmap_->worldToMap(point.x, point.y, x, y) &&
                      !blockingCost(costmap_->getCost(x, y));
-            });
+            })));
         if (!observed_blockers_clear) {
           occupied_goal_clear_active_ = false;
         } else {
@@ -945,7 +1023,11 @@ bool TebLocalPlannerROS::transformGlobalPlan(const std::vector<geometry_msgs::ms
               " window_end=" + std::to_string(candidate_window_end));
           }
           geometry_msgs::msg::PoseStamped candidate;
-          tf2::doTransform(planPoseAt(idx), candidate, plan_to_global_transform);
+          candidate = candidate_pose(idx);
+          if (!vehicleGoalPoseFree(candidate)) {
+            return reject("vehicle_collision", "idx=" + std::to_string(idx) +
+              " d=" + std::to_string(vehicleGoalSignedDistance(candidate)));
+          }
           geometry_msgs::msg::Pose2D pose;
           pose.x = candidate.pose.position.x;
           pose.y = candidate.pose.position.y;
@@ -1054,6 +1136,29 @@ bool TebLocalPlannerROS::transformGlobalPlan(const std::vector<geometry_msgs::ms
       }
     }
 
+    if (standoff_idx >= 0 && row_pose_free(end_idx)) vehicle_search_failed = false;
+    goal_dbg.selected_idx = end_idx;
+    goal_dbg.selected_pose = candidate_pose(end_idx).pose;
+    goal_dbg.selected_distance = vehicleGoalSignedDistance(candidate_pose(end_idx));
+    goal_dbg.success = !occupied_goal_no_standoff_ && !vehicle_search_failed && row_pose_free(end_idx);
+    if (occupied_goal_no_standoff_) {
+      goal_dbg.reason = "global_goal_hold";
+    } else if (vehicle_search_failed || !vehicleGoalPoseFree(candidate_pose(end_idx))) {
+      goal_dbg.reason = "no_safe_terminal";
+      goal_dbg.success = false;
+      publishVehicleGoalSearchDebug();
+      return false;
+    } else if (standoff_idx >= 0) {
+      goal_dbg.reason = "global_goal_standoff";
+    } else if (end_idx > lookahead_idx) {
+      goal_dbg.reason = "advanced";
+    } else if (end_idx < lookahead_idx) {
+      goal_dbg.reason = "retreated";
+    } else {
+      goal_dbg.reason = "unchanged";
+    }
+    publishVehicleGoalSearchDebug();
+
     auto publish_decision_marker = [&](const rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr & pub,
                                        const std::string & ns,
                                        const geometry_msgs::msg::PoseStamped * pose,
@@ -1146,7 +1251,13 @@ bool TebLocalPlannerROS::transformGlobalPlan(const std::vector<geometry_msgs::ms
     }
 
     for (int k = segment_start_idx; k <= end_idx; ++k) {
-      tf2::doTransform(planPoseAt(k), newer_pose, plan_to_global_transform);
+      if (k == end_idx) {
+        newer_pose = candidate_pose(k);
+      } else {
+        // Estimated yaw is for terminal testing; keep the source orientations
+        // on intermediate poses used to initialize the trajectory.
+        tf2::doTransform(planPoseAt(k), newer_pose, plan_to_global_transform);
+      }
       transformed_plan.push_back(newer_pose);
     }
 
@@ -1176,7 +1287,7 @@ bool TebLocalPlannerROS::transformGlobalPlan(const std::vector<geometry_msgs::ms
       "[transformGlobalPlan]: 前视=%.3f 跨度上限=%.3f 裁剪长度=%.3f 角点=%d "
       "在视界内=%d 锁定=%d 行终点=%d 最后占用=%d 窗口终点=%d 裁剪剩余行=%d "
       "裁剪从=%d 裁剪到=%d",
-      max_plan_length, has_span_limit ? arc_limit : -1.0, clip_length,
+      max_plan_length, std::isfinite(arc_limit) ? arc_limit : -1.0, clip_length,
       corner_idx, corner_in_horizon ? 1 : 0, lock_mode,
       row_end_idx, last_occ, end_idx, need_prune_remaining_row ? 1 : 0,
       prune_row_from_idx ? *prune_row_from_idx : -1,

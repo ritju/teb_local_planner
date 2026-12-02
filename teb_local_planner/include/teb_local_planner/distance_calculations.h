@@ -260,6 +260,44 @@ inline double distance_polygon_to_polygon_2d(const Point2dContainer& vertices1, 
 
   return dist;
 }
+
+/**
+ * Euclidean clearance when disjoint, negative minimum translation depth when
+ * overlapping. Both inputs must be convex and ordered; a point or segment is
+ * also supported provided the other input is a nondegenerate convex polygon.
+ * The two possible escape directions are tested separately, including complete
+ * containment (the intersection interval length is NOT the penetration depth).
+ */
+inline double signed_distance_convex_polygons_2d(
+    const Point2dContainer& a, const Point2dContainer& b)
+{
+  if (a.empty() || b.empty())
+    return HUGE_VAL;
+
+  double depth = HUGE_VAL;
+  bool separated = false;
+  const auto test_axes = [&](const Point2dContainer& vertices) {
+    for (std::size_t i = 0; i < vertices.size(); ++i)
+    {
+      const Eigen::Vector2d edge = vertices[(i + 1) % vertices.size()] - vertices[i];
+      const double length = edge.norm();
+      if (length < 1e-12)
+        continue;
+      const Eigen::Vector2d axis(-edge.y() / length, edge.x() / length);
+      double amin = HUGE_VAL, amax = -HUGE_VAL, bmin = HUGE_VAL, bmax = -HUGE_VAL;
+      for (const auto& v : a) { const double p = axis.dot(v); amin = std::min(amin, p); amax = std::max(amax, p); }
+      for (const auto& v : b) { const double p = axis.dot(v); bmin = std::min(bmin, p); bmax = std::max(bmax, p); }
+      if (amax < bmin || bmax < amin)
+        separated = true;
+      depth = std::min(depth, std::min(amax - bmin, bmax - amin));
+    }
+  };
+  test_axes(a);
+  test_axes(b);
+  if (!separated && std::isfinite(depth))
+    return -std::max(0.0, depth);
+  return distance_polygon_to_polygon_2d(a, b);
+}
   
   
   

@@ -385,6 +385,7 @@ public:
   {
     clearGraph();
     teb_.clearTimedElasticBand();
+    vehicle_obstacle_diagnostics_ = VehicleObstacleDiagnostics{};
   }
   
   /**
@@ -559,6 +560,22 @@ public:
    */
   bool isTrajectoryContourFeasible(double inscribed_radius = 0.0);
 
+  struct VehicleObstacleDiagnostics
+  {
+    std::size_t contours = 0, edges = 0, nonzero_edges = 0, check_samples = 0;
+    double max_obstacle_error = 0.0, max_inflation_error = 0.0;
+    double obstacle_cost = 0.0, inflation_cost = 0.0;
+    double min_edge_distance = HUGE_VAL, min_check_distance = HUGE_VAL;
+    double max_penetration = 0.0;
+    bool feasible = true;
+  };
+
+  const VehicleObstacleDiagnostics& vehicleObstacleDiagnostics() const
+  { return vehicle_obstacle_diagnostics_; }
+
+  // Always checks scan-derived vehicle solids, independently of generic contour flags.
+  bool isVehicleTrajectoryFeasible();
+
   /**
    * @brief Check whether the footprint of the robot at the pose touches an obstacle or not.
    *
@@ -678,6 +695,10 @@ protected:
    * @param weight_multiplier Specify an additional weight multipler (in addition to the the config weight)
    */
   void AddEdgesObstaclesLegacy(double weight_multiplier=1.0);
+
+  void AddEdgesVehicleObstacles(double weight_multiplier=1.0);
+  void updateVehicleObstacleDiagnostics();
+  void logVehicleObstacleDiagnosticsIfDue();
   
   /**
    * @brief Add all edges (local cost functions) related to minimizing the distance to via-points
@@ -796,6 +817,8 @@ protected:
   std::shared_ptr<LineObstacle> wall_side_clearance_fallback_;
   rclcpp::Time last_wall_obstacle_cost_log_time_{0, 0, RCL_ROS_TIME}; //!< 贴边/障碍代价日志节流时间戳
   bool enable_wall_obstacle_cost_log_{true}; //!< false 时跳过 logWallAndObstacleCostsIfDue（HCP 非 best）
+  VehicleObstacleDiagnostics vehicle_obstacle_diagnostics_;
+  rclcpp::Time last_vehicle_obstacle_log_time_{0, 0, RCL_ROS_TIME};
 
   bool initialized_; //!< Keeps track about the correct initialization of this class
   bool optimized_; //!< This variable is \c true as long as the last optimization has been completed successful
