@@ -736,7 +736,8 @@ bool TebLocalPlannerROS::trySelectWallSegmentFromCandidates(
     if (absolute_cosine_parallelism < parallelism_cosine_threshold) {
       RCLCPP_WARN_THROTTLE(logger_, *(clock_), 2000, "[trySelectWallSegmentFromCandidates] Edge following:"
                          "墙线与路径不平行: %.2f 度, 平行度阈值: %.2f 度", 
-                         absolute_cosine_parallelism * 180.0 / M_PI, parallel_tolerance_degrees);
+                         std::acos(std::min(1.0, absolute_cosine_parallelism)) * 180.0 / M_PI,
+                         parallel_tolerance_degrees);
       continue;
     }
     const double wall_line_implicit_x_coefficient = wall_segment_delta_y;
@@ -778,11 +779,6 @@ bool TebLocalPlannerROS::trySelectWallSegmentFromCandidates(
     best_candidate_wall_end_position.x, best_candidate_wall_end_position.y);
   minimum_average_distance_to_plan = best_minimum_average_distance;
   robot_perpendicular_distance_to_edge_line = best_robot_perpendicular_distance_to_wall;
-  RCLCPP_INFO_THROTTLE(logger_, *(clock_), 2000, "[trySelectWallSegmentFromCandidates] Edge following:"
-                      "选择的墙线起点: (%.2f, %.2f), 终点: (%.2f, %.2f), 平均距离: %.2f, 机器人到墙线距离: %.2f", 
-                       selected_edge_segment_start.x(), selected_edge_segment_start.y(), 
-                       selected_edge_segment_end.x(), selected_edge_segment_end.y(), 
-                       minimum_average_distance_to_plan, robot_perpendicular_distance_to_edge_line);
   return true;
 }
 
@@ -1022,15 +1018,6 @@ bool TebLocalPlannerROS::trySelectBestReferencePathFromList(
         continue;
       }
 
-      RCLCPP_INFO_THROTTLE(
-        logger_, *(clock_), 2000,
-        "[trySelectBestReferencePathFromList] Edge following: 局部贴边段 "
-        "(%.2f, %.2f)->(%.2f, %.2f), path->ref max=%.2f mean=%.2f overlap=%.2f",
-        local_segment_start.x(), local_segment_start.y(),
-        local_segment_end.x(), local_segment_end.y(),
-        max_distance_to_reference, mean_distance_to_reference,
-        overlap_arc_length_to_reference);
-
       if (mean_distance_to_reference < best_minimum_average_distance_to_plan) {
         best_minimum_average_distance_to_plan = mean_distance_to_reference;
         best_reference_segment_start = local_segment_start;
@@ -1115,7 +1102,8 @@ void TebLocalPlannerROS::applyWallLineSegmentAndVisual(
   const Eigen::Vector2d& wall_line_segment_end,
   const nav_msgs::msg::Path& input_path,
   const double minimum_average_distance_to_plan,
-  const double robot_perpendicular_distance_to_edge_line)
+  const double robot_perpendicular_distance_to_edge_line,
+  const char * selected_source)
 {
   
   if (protrusionBlocksEdgeEntryForWallSegment(
@@ -1130,17 +1118,21 @@ void TebLocalPlannerROS::applyWallLineSegmentAndVisual(
   wall_line_points_.push_back(wall_line_segment_start);
   wall_line_points_.push_back(wall_line_segment_end);
   updateScheduledWallDistWeights(robot_perpendicular_distance_to_edge_line);
-  RCLCPP_INFO_THROTTLE(
-    logger_, *(clock_), 2000,
-    "[applyWallLineSegmentAndVisual] Edge following: 机器人到贴边线距离 %.3f m, 贴边权重: %.2f, 侧隙Pull: %.2f",
-    robot_perpendicular_distance_to_edge_line, cfg_->optim.weight_wall_line_dist,
-    cfg_->optim.weight_wall_side_pull);
-  (void)minimum_average_distance_to_plan;
   wall_line_update_time_ = clock_->now();
   std_msgs::msg::Float32 edge_distance_message;
   edge_distance_message.data = static_cast<float>(robot_perpendicular_distance_to_edge_line);
   edge_distance_publisher_->publish(edge_distance_message);
   switchParameterMode(true);
+  RCLCPP_INFO_THROTTLE(
+    logger_, *(clock_), 2000,
+    "[Edge following][selected] 来源=%s 线段=(%.2f,%.2f)-(%.2f,%.2f) "
+    "路径距线=%.3f m 机器人距线=%.3f m 障碍距离=%.2f m 时间权重=%.2f "
+    "墙线权重=%.2f 侧隙Pull=%.2f",
+    selected_source, wall_line_segment_start.x(), wall_line_segment_start.y(),
+    wall_line_segment_end.x(), wall_line_segment_end.y(), minimum_average_distance_to_plan,
+    robot_perpendicular_distance_to_edge_line, cfg_->obstacles.min_obstacle_dist,
+    cfg_->optim.weight_optimaltime, cfg_->optim.weight_wall_line_dist,
+    cfg_->optim.weight_wall_side_pull);
 
   visualization_msgs::msg::Marker wall_line_marker_message;
   wall_line_marker_message.ns = "teb_local_planner";
@@ -1208,9 +1200,6 @@ void TebLocalPlannerROS::mergeFusionPrimaryWithReference(
     fusion_primary_lock_until_ =
       current_clock_time +
       rclcpp::Duration::from_seconds(fusion_lock_duration_s);
-    RCLCPP_INFO_THROTTLE(logger_, *(clock_), 2000, 
-                         "[mergeFusionPrimaryWithReference] Edge following:"
-                         "贴边参考线和墙线或路沿特征接近");
   }
 
   // 3) 依据“几何接近/锁定中/参考不可用”决定是否优先主来源。
@@ -1228,15 +1217,14 @@ void TebLocalPlannerROS::mergeFusionPrimaryWithReference(
   }
 
   if (use_primary_segment) {
-    RCLCPP_INFO_THROTTLE(logger_, *(clock_), 2000, 
-                         "[mergeFusionPrimaryWithReference] Edge following:"
-                         "使用提取的墙线或是路沿作为贴边路径");
     applyWallLineSegmentAndVisual(
       fusion_primary_segment_start,
       fusion_primary_segment_end,
       input_path,
       fusion_primary_minimum_average_distance_to_plan,
-      fusion_primary_robot_perpendicular_distance_to_edge);
+      fusion_primary_robot_perpendicular_distance_to_edge,
+      segments_geometrically_close ? "fusion_primary_match" :
+        (reference_segment_valid ? "fusion_primary_lock" : "fusion_primary_only"));
     cacheReferenceLineHold(
       fusion_primary_segment_start,
       fusion_primary_segment_end,
@@ -1248,15 +1236,13 @@ void TebLocalPlannerROS::mergeFusionPrimaryWithReference(
 
   // 4) 主来源不可用时，回退到参考线。
   if (reference_segment_valid) {
-    RCLCPP_INFO_THROTTLE(logger_, *(clock_), 2000, 
-                         "[mergeFusionPrimaryWithReference] Edge following:"
-                         "使用贴边参考线作为贴边路径");
     applyWallLineSegmentAndVisual(
       reference_segment_start,
       reference_segment_end,
       input_path,
       reference_minimum_average_distance_to_plan,
-      reference_robot_perpendicular_distance_to_edge);
+      reference_robot_perpendicular_distance_to_edge,
+      "fusion_reference");
     cacheReferenceLineHold(
       reference_segment_start,
       reference_segment_end,
@@ -1273,15 +1259,13 @@ void TebLocalPlannerROS::mergeFusionPrimaryWithReference(
       reference_line_last_success_time_.nanoseconds() != 0u &&
       (current_clock_time - reference_line_last_success_time_).seconds() <
         reference_no_valid_path_timeout_seconds) {
-    RCLCPP_INFO_THROTTLE(logger_, *(clock_), 2000, 
-                         "[mergeFusionPrimaryWithReference] Edge following:"
-                         "使用缓存的贴边参考线作为贴边路径");
     applyWallLineSegmentAndVisual(
       reference_line_hold_[0],
       reference_line_hold_[1],
       input_path,
       reference_line_hold_minimum_average_distance_to_plan_,
-      reference_line_hold_robot_perpendicular_distance_to_edge_line_);
+      reference_line_hold_robot_perpendicular_distance_to_edge_line_,
+      "fusion_cache");
     return;
   }
 
@@ -1358,19 +1342,13 @@ void TebLocalPlannerROS::applyReferenceLineHoldFallbackOrExit(
       reference_line_last_success_time_.nanoseconds() != 0u &&
       (current_clock_time - reference_line_last_success_time_).seconds() <
         reference_no_valid_path_timeout_s) {
-    RCLCPP_INFO_THROTTLE(logger_, *(clock_), 2000,
-      "[applyReferenceLineHoldFallbackOrExit] Edge following: 使用缓存的参考路径作为贴边路径"
-      "参考路径起点: (%.2f, %.2f), 参考路径终点: (%.2f, %.2f), 参考路径最小平均距离: %.2f, 参考路径与机器人垂直距离: %.2f",
-      reference_line_hold_[0].x(), reference_line_hold_[0].y(),
-      reference_line_hold_[1].x(), reference_line_hold_[1].y(),
-      reference_line_hold_minimum_average_distance_to_plan_,
-      reference_line_hold_robot_perpendicular_distance_to_edge_line_);
     applyWallLineSegmentAndVisual(
       reference_line_hold_[0],
       reference_line_hold_[1],
       input_path,
       reference_line_hold_minimum_average_distance_to_plan_,
-      reference_line_hold_robot_perpendicular_distance_to_edge_line_);
+      reference_line_hold_robot_perpendicular_distance_to_edge_line_,
+      "reference_cache");
     return;
   }
   exitEdgeFollowingMode(
@@ -1409,17 +1387,13 @@ void TebLocalPlannerROS::updateReferenceLineVec(
     selected_robot_dist_to_edge);
   const rclcpp::Time current_clock_time = clock_->now();
   if (selected_reference_ok) {
-    RCLCPP_INFO_THROTTLE(logger_, *(clock_), 2000, "[updateReferenceLineVec] Edge following: 选择参考路径起点: (%.2f, %.2f),"
-                        "参考路径终点: (%.2f, %.2f), 参考路径最小平均距离: %.2f, 参考路径与机器人垂直距离: %.2f",
-                        selected_reference_segment_start.x(), selected_reference_segment_start.y(), 
-                        selected_reference_segment_end.x(), selected_reference_segment_end.y(), 
-                        selected_min_avg_dist_to_plan, selected_robot_dist_to_edge);
     applyWallLineSegmentAndVisual(
       selected_reference_segment_start,
       selected_reference_segment_end,
       input_path,
       selected_min_avg_dist_to_plan,
-      selected_robot_dist_to_edge);
+      selected_robot_dist_to_edge,
+      "reference");
     cacheReferenceLineHold(
       selected_reference_segment_start,
       selected_reference_segment_end,
@@ -1432,7 +1406,7 @@ void TebLocalPlannerROS::updateReferenceLineVec(
 }
 
 void TebLocalPlannerROS::runEdgeFollowingPathUpdate(
-  std::vector<geometry_msgs::msg::PoseStamped>& transformed_plan,
+  nav_msgs::msg::Path input_path,
   const geometry_msgs::msg::PoseStamped& robot_pose)
 {
   
@@ -1445,7 +1419,7 @@ void TebLocalPlannerROS::runEdgeFollowingPathUpdate(
     return;
   }
 
-  if (transformed_plan.size() < 2) {
+  if (input_path.poses.size() < 2) {
     exitEdgeFollowingMode(
       "runEdgeFollowingPathUpdate",
       "转换路径点数太少，退出贴边模式");
@@ -1482,28 +1456,7 @@ void TebLocalPlannerROS::runEdgeFollowingPathUpdate(
     }
   }
 
-  // 将 transformed_plan 按弧长截断到 transform_path_line_length，仅作为本拍贴边匹配窗。
-  double accumulated_dist_m = 0.0;
-  unsigned int input_path_end_idx =
-    static_cast<unsigned int>(transformed_plan.size() - 1);
-  for (unsigned int segment_end_index = 1; segment_end_index < transformed_plan.size();
-       segment_end_index++) {
-    accumulated_dist_m += distance_points2d(
-      transformed_plan[segment_end_index - 1].pose.position,
-      transformed_plan[segment_end_index].pose.position);
-    if (accumulated_dist_m >= cfg_->wall_line.transform_path_line_length) {
-      input_path_end_idx = segment_end_index;
-      break;
-    }
-  }
-  nav_msgs::msg::Path input_path;
-  input_path.header = transformed_plan.at(0).header;
-  input_path.poses =
-    std::vector<geometry_msgs::msg::PoseStamped>(transformed_plan.begin(),
-      transformed_plan.begin() +
-        static_cast<std::ptrdiff_t>(input_path_end_idx + 1));
-  transformed_path->publish(input_path);
-
+  // The control loop already published this window; edge logic uses the same copy.
   updateEdgeMonitorCorridors(robot_pose, input_path.poses);
 
   struct MonitorCorridorGuard
@@ -1603,7 +1556,8 @@ void TebLocalPlannerROS::runEdgeFollowingPathUpdate(
           selected_reference_segment_end,
           input_path,
           reference_min_avg_dist,
-          reference_robot_dist_to_edge);
+          reference_robot_dist_to_edge,
+          "fusion_reference");
         cacheReferenceLineHold(
           selected_reference_segment_start,
           selected_reference_segment_end,

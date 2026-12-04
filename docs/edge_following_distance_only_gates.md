@@ -37,7 +37,7 @@
 
 ## 保留
 
-- `transform_path_line_length`：在 `runEdgeFollowingPathUpdate` 按**弧长**截断；不足则退出贴边（不再在 `shouldRunEdgeFollowingForTransformedPlan` 用弦长复查）
+- `transform_path_line_length`：在控制周期按**弧长**生成局部窗口并发布 `teb_transformed_path`，贴边逻辑使用同一窗口的副本；不足阈值时仍保留现有点，不再在 `shouldRunEdgeFollowingForTransformedPlan` 用弦长复查。发布时机详见 [`teb_transformed_path` 发布时机](teb_transformed_path_publication.md)。
 - `paths_near_edge_enter_hit_count` / `exit_miss_count` 滞后  
 - 机器人相对路径航向差（`trySelectSegmentFromTwoPointPath` 内 ±45°，属车头与 path，不是边线平行度）  
 - 最近邻段扩窗写 `wall_line_points_`  
@@ -46,7 +46,7 @@
 
 | 参数 | 用途 |
 |------|------|
-| `transform_path_line_length` | 局部 path 截取/贴边所需最小**弧长** [m] |
+| `transform_path_line_length` | 发布和贴边匹配共用的局部 path 窗口截取**弧长** [m] |
 | `paths_near_edge_match_distance_threshold` | mission 走廊：重叠窗内 path 点到 mission 折线最大允许垂距 |
 | `distance_tolerance` | reference/边线：重叠窗内 path 点到参考折线/线段最大允许垂距 |
 | `min_path_edge_overlap_length` | 三处门控共用：路径与边线/折线最小重叠弧长 [m]，默认 0.5 |

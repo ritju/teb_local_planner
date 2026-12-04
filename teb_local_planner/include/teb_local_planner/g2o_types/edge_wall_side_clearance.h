@@ -60,10 +60,10 @@ namespace teb_local_planner
  * @brief 矩形 footprint 到贴边参考障碍（墙线 guide）的侧隙代价（方案 A：二维 Pull/Push）
  *
  * \f$ g = \mathrm{dist}(F(s_i), W) \f$
- * - \c _error[0] = g - g*                     （Pull：始终拉向目标侧隙）
+ * - \c _error[0] = g - g*                     （Pull：拉向目标侧隙）
  * - \c _error[1] = max(g_push - g, 0)         （Push：仅过近时推远）
  *
- * 当 (g - g*) > attract_max 时将 Pull 误差置 0，避免过远乱拽。
+ * 当 (g - g*) > attract_max 时将 Pull 误差置 0，避免远处贴墙。
  */
 class EdgeWallSideClearance : public BaseTebUnaryEdge<2, const Obstacle*, VertexPose>
 {

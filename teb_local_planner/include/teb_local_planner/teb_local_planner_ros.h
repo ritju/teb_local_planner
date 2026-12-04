@@ -302,7 +302,7 @@
   void applyReferenceLineHoldFallbackOrExit(const nav_msgs::msg::Path& input_path);
   /** @brief 贴边主入口：根据 edge_mode 分派墙线/路沿/参考线更新逻辑。 */
   void runEdgeFollowingPathUpdate(
-    std::vector<geometry_msgs::msg::PoseStamped>& transformed_plan,
+    nav_msgs::msg::Path input_path,
     const geometry_msgs::msg::PoseStamped& robot_pose);
   /**
    * @brief 判断当前 transformed_plan 是否满足进入/维持贴边：各点到 active mission 折线的
@@ -380,7 +380,8 @@
     const Eigen::Vector2d& wall_line_segment_end,
     const nav_msgs::msg::Path& input_path,
     double minimum_average_distance_to_plan,
-    double robot_perpendicular_distance_to_edge_line);
+    double robot_perpendicular_distance_to_edge_line,
+    const char * selected_source);
   /**
    * @brief 根据机器人到贴边线垂距，计算贴边权重。
    */
