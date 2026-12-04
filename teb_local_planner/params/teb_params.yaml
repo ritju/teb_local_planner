@@ -92,11 +92,11 @@
         wall_line_dist_weight_scale_under_min_upper: 1.0
         # robot_dist in [min_wall_dist, distance_tolerance]: weight scales from 1.0*W to this*W
         wall_line_dist_robot_weight_radius: 2.0 # 机器人前向渐变权重距离，避免在机器人处权重过大，导致路径不平滑
-        wall_line_dist_weight_scale_at_robot: 0.6 # 起点附近贴边权重
+        wall_line_dist_weight_scale_at_robot: 1.0 # 起点附近贴边权重
         wall_line_dist_weight_scale_far: 1.0 # 达到wall_line_dist_weight_scale_far距离附近贴边权重
-        wall_line_dist_weight_scale_at_distance_tolerance: 0.7 # 机器人与贴边线距离增大而权重减小的比例
-        
-        switch_static_layer: true # 贴边时是否开关局部代价图静态图层
+        wall_line_dist_weight_scale_at_distance_tolerance: 0.3 # 机器人与贴边线距离增大而权重减小的比例
+
+        switch_static_layer: false # 贴边时是否开关局部代价图静态图层
         switch_local_footprint: true # 贴边时是否调整局部轮廓为edge_footprint_vertices
         switch_global_footprint: true # 贴边时是否调整全局轮廓为edge_footprint_vertices
         wall_line_safety_offset: 0.00 # 贴边线偏移距离，裁剪障碍物轮廓时使用

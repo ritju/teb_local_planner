@@ -32,7 +32,9 @@
 #include <cctype>
 #include <cstring>
 #include <exception>
+#include <iomanip>
 #include <limits>
+#include <sstream>
 
 #include "teb_local_planner/detail/edge_mode_env.hpp"
 
@@ -40,6 +42,19 @@ using nav2_util::declare_parameter_if_not_declared;
 
 namespace teb_local_planner
 {
+namespace
+{
+std::string formatEdgeLogMetric(double value, bool available, const char * unit)
+{
+  if (!available) {
+    return "N/A";
+  }
+  std::ostringstream text;
+  text << std::fixed << std::setprecision(2) << value << unit;
+  return text.str();
+}
+}  // namespace
+
 bool TebLocalPlannerROS::isVehicleInEdgeFollowingExitCorridor(
   const geometry_msgs::msg::PoseStamped& robot_pose,
   const Eigen::Vector2d& wall_w0,
@@ -103,15 +118,15 @@ void TebLocalPlannerROS::updateWallLineVec(
 
    // 贴边时：车辆在「方向前后 × 墙法向内外」走廊内则退出（有墙段用走廊；否则退回圆形距离阈值）
    bool has_near_vehicles = false;
+  std::size_t nearby_vehicle_count = 0;
    {
      std::lock_guard<std::mutex> veh_lock(global_vehicle_poses_mutex_);
-     RCLCPP_INFO_THROTTLE(logger_, *(clock_), 2000, "Edge following: 机器人附近车辆数量: %ld", global_vehicle_poses_.size());
+    nearby_vehicle_count = global_vehicle_poses_.size();
      const bool have_wall_segment = (wall_line_points_.size() >= 2);
      Eigen::Vector2d w0, w1;
      if (have_wall_segment) {
        w0 = wall_line_points_[0];
        w1 = wall_line_points_[1];
-       RCLCPP_INFO_THROTTLE(logger_, *(clock_), 2000, "Edge following: 墙线起点: (%.2f, %.2f), 终点: (%.2f, %.2f)", w0.x(), w0.y(), w1.x(), w1.y());
      }
      for (const auto& vehicle : global_vehicle_poses_) {
        bool in_exit_region = false;
@@ -170,7 +185,6 @@ void TebLocalPlannerROS::updateWallLineVec(
     const double dx_path = end_pose.x - start_pose.x;
     const double dy_path = end_pose.y - start_pose.y;
     const double path_length = std::hypot(dx_path, dy_path);
-    RCLCPP_INFO_THROTTLE(logger_, *(clock_), 2000, "Edge following: 路径长度: %.2f", path_length);
     if (path_length > cfg_->wall_line.min_path_line_length) {
       // 计算路径方向角度（相对于世界坐标系）
       const double path_yaw = std::atan2(dy_path, dx_path);
@@ -205,6 +219,12 @@ void TebLocalPlannerROS::updateWallLineVec(
     nav_msgs::msg::Path best_wall_path;
     geometry_msgs::msg::Point best_wall_start, best_wall_end;
     double best_robot_to_edge_distance = std::numeric_limits<double>::max();
+    std::size_t length_valid_count = 0;
+    std::size_t parallel_count = 0;
+    double nearest_path_distance = -1.0;
+    double nearest_robot_distance = -1.0;
+    double nearest_angle_deg = -1.0;
+    double nearest_wall_length = -1.0;
     for(const auto& wall_path : wall_line) 
     {
       if(wall_path.poses.size() < 2) continue; // 无效墙线
@@ -218,6 +238,7 @@ void TebLocalPlannerROS::updateWallLineVec(
       const double dy_wall = wall_end.y - wall_start.y;
       const double wall_length = std::hypot(dx_wall, dy_wall);
       if(wall_length < min_wall_line_length_) continue; // 无效墙线
+      ++length_valid_count;
       
       const double dir_wall_x = dx_wall / wall_length;
       const double dir_wall_y = dy_wall / wall_length;
@@ -229,6 +250,7 @@ void TebLocalPlannerROS::updateWallLineVec(
       
       // 检查平行度是否满足要求
       if(cos_theta < parallel_threshold) continue;
+      ++parallel_count;
       
       // 计算垂直距离
       const double A = dy_wall;
@@ -240,11 +262,12 @@ void TebLocalPlannerROS::updateWallLineVec(
       const double avg_distance = numerator / denominator;
       const double robot_to_edge_distance =
         std::fabs(A * robot_pose.pose.position.x + B * robot_pose.pose.position.y + C) / denominator;
-      
-      RCLCPP_INFO_THROTTLE(logger_, *(clock_), 2000, "Edge following: 墙线与路径平行度: %.2f, 距离: %.2f", 
-                           acos(cos_theta) * 180.0 / M_PI, avg_distance);
-      RCLCPP_INFO_THROTTLE(logger_, *(clock_), 2000, "Edge following: 机器人到墙线距离: %.2f", 
-                           robot_to_edge_distance);
+      if (nearest_path_distance < 0.0 || avg_distance < nearest_path_distance) {
+        nearest_path_distance = avg_distance;
+        nearest_robot_distance = robot_to_edge_distance;
+        nearest_angle_deg = std::acos(std::min(1.0, cos_theta)) * 180.0 / M_PI;
+        nearest_wall_length = wall_length;
+      }
       
       // 记录满足平行度且距离最小的墙线
       if (avg_distance <= distance_tolerance && avg_distance < min_distance) 
@@ -255,9 +278,6 @@ void TebLocalPlannerROS::updateWallLineVec(
         best_wall_path = wall_path;
         best_wall_start = wall_start;
         best_wall_end = wall_end;
-      } else {
-        RCLCPP_INFO_THROTTLE(logger_, *(clock_), 2000, "Edge following: 墙线与路径平行度不满足要求: %.2f, 距离: %.2f", 
-                             acos(cos_theta) * 180.0 / M_PI, avg_distance);
       }
     }
 
@@ -285,11 +305,6 @@ void TebLocalPlannerROS::updateWallLineVec(
       
       // Switch to edge-following mode parameters
       switchParameterMode(true);
-      
-      RCLCPP_INFO_THROTTLE(logger_, *(clock_), 2000, "Edge following: 选择最佳墙线距离: %.2f", min_distance);
-      RCLCPP_INFO_THROTTLE(logger_, *(clock_), 2000, "Edge following: 最小障碍物距离: %.2f, 最优时间权重: %.2f, 墙线距离权重: %.2f, 侧隙Pull: %.2f", 
-                           cfg_->obstacles.min_obstacle_dist, cfg_->optim.weight_optimaltime, 
-                           cfg_->optim.weight_wall_line_dist, cfg_->optim.weight_wall_side_pull);
       
       // 发布可视化标记
       visualization_msgs::msg::Marker marker_msg;
@@ -322,7 +337,6 @@ void TebLocalPlannerROS::updateWallLineVec(
     }
     else 
     {
-      RCLCPP_WARN_THROTTLE(logger_, *(clock_), 2000, "Edge following: 没有找到合适的墙线，准备退出贴边模式，清空贴边配置");
       // 6. 如果没有找到合适的墙线，检查是否需要清除现有配置
       if(wall_line_points_.size() > 0)
       {
@@ -335,6 +349,35 @@ void TebLocalPlannerROS::updateWallLineVec(
         }
       }
     }
+    const bool have_active_wall = wall_line_points_.size() >= 2;
+    std::string active_segment = "N/A";
+    if (have_active_wall) {
+      std::ostringstream segment;
+      segment << std::fixed << std::setprecision(2)
+              << "(" << wall_line_points_[0].x() << "," << wall_line_points_[0].y() << ")-("
+              << wall_line_points_[1].x() << "," << wall_line_points_[1].y() << ")";
+      active_segment = segment.str();
+    }
+    const char * candidate_status = found_valid_wall ? "已选中" :
+      (wall_line.empty() ? "无候选线" :
+      (length_valid_count == 0 ? "无有效候选线" :
+      (parallel_count == 0 ? "角度不符" : "距离超限")));
+    const std::string wall_length_text = formatEdgeLogMetric(nearest_wall_length, parallel_count > 0, " m");
+    const std::string angle_text = formatEdgeLogMetric(nearest_angle_deg, parallel_count > 0, "°");
+    const std::string path_distance_text = formatEdgeLogMetric(nearest_path_distance, parallel_count > 0, " m");
+    const std::string robot_distance_text = formatEdgeLogMetric(nearest_robot_distance, parallel_count > 0, " m");
+    RCLCPP_INFO_THROTTLE(
+      logger_, *(clock_), 2000,
+      "[Edge following][wall] 状态=%s 车辆=%zu 路径长=%.2f m 候选=%zu 长度合格=%zu 平行合格=%zu "
+      "最近候选长=%s 夹角=%s 路径起点距墙=%s 机器人距墙=%s "
+      "选中=%d 贴边中=%d 当前线段=%s "
+      "障碍距离=%.2f m 时间权重=%.2f 墙线权重=%.2f 侧隙Pull=%.2f",
+      candidate_status, nearby_vehicle_count, path_length, wall_line.size(),
+      length_valid_count, parallel_count, wall_length_text.c_str(), angle_text.c_str(),
+      path_distance_text.c_str(), robot_distance_text.c_str(),
+      found_valid_wall ? 1 : 0, is_edge_following_mode_ ? 1 : 0, active_segment.c_str(),
+      cfg_->obstacles.min_obstacle_dist, cfg_->optim.weight_optimaltime,
+      cfg_->optim.weight_wall_line_dist, cfg_->optim.weight_wall_side_pull);
  }
  
  void TebLocalPlannerROS::updateCurbLineVec(
@@ -358,10 +401,10 @@ void TebLocalPlannerROS::updateWallLineVec(
 
    // 贴边时：车辆在「方向前后 × 墙线法向内外」走廊内则退出（与 updateWallLineVec 逻辑一致）
    bool has_near_vehicles = false;
+  std::size_t nearby_vehicle_count = 0;
    {
      std::lock_guard<std::mutex> veh_lock(global_vehicle_poses_mutex_);
-     RCLCPP_INFO_THROTTLE(logger_, *(clock_), 2000, "[updateCurbLineVec] Edge following: 机器人附近车辆数量: %ld", 
-                          global_vehicle_poses_.size());
+    nearby_vehicle_count = global_vehicle_poses_.size();
      const bool have_wall_segment = (wall_line_points_.size() >= 2);
      Eigen::Vector2d w0, w1;
      if (have_wall_segment) {
@@ -457,6 +500,11 @@ void TebLocalPlannerROS::updateWallLineVec(
    nav_msgs::msg::Path best_wall_path;
    geometry_msgs::msg::Point best_wall_start, best_wall_end;
    double best_robot_to_edge_distance = std::numeric_limits<double>::max();
+ double candidate_wall_length = -1.0;
+ double candidate_angle_deg = -1.0;
+ double candidate_path_distance = -1.0;
+ double candidate_robot_distance = -1.0;
+ bool candidate_parallel = false;
    if(curb_line.poses.size() > 1)
    {
      // 4. 提取墙线端点
@@ -467,46 +515,36 @@ void TebLocalPlannerROS::updateWallLineVec(
      const double dx_wall = wall_end.x - wall_start.x;
      const double dy_wall = wall_end.y - wall_start.y;
      const double wall_length = std::hypot(dx_wall, dy_wall);
+     candidate_wall_length = wall_length;
      if(wall_length > min_wall_line_length_)
      {
-       RCLCPP_INFO_THROTTLE(logger_, *(clock_), 2000, "[updateCurbLineVec] Edge following: 墙线长度: %.2f !", wall_length);
        const double dir_wall_x = dx_wall / wall_length;
        const double dir_wall_y = dy_wall / wall_length;
        
        // 计算平行度（余弦值）
        const double dot_product = dir_input_x * dir_wall_x + dir_input_y * dir_wall_y;
        const double cos_theta = std::fabs(dot_product);
+       const double parallel_angle_deg = std::acos(std::min(1.0, cos_theta)) * 180.0 / M_PI;
+       candidate_angle_deg = parallel_angle_deg;
        const double parallel_threshold = std::abs(std::cos(parallel_tolerance / 180 * M_PI));
-       if (cos_theta <= 1.0)
-       {
-         RCLCPP_INFO_THROTTLE(logger_, *(clock_), 2000, "[updateCurbLineVec] Edge following: 马路边沿与路径夹角: %.2f !", std::acos(cos_theta) / M_PI * 180);
-       }
+       candidate_parallel = cos_theta > parallel_threshold;
+       const double A = dy_wall;
+       const double B = -dx_wall;
+       const double C = wall_end.x * wall_start.y - wall_start.x * wall_end.y;
+       const double denominator = std::hypot(A, B);
+       candidate_path_distance =
+         std::fabs(A * start_pose.x + B * start_pose.y + C) / denominator;
+       candidate_robot_distance =
+         std::fabs(A * robot_pose.pose.position.x + B * robot_pose.pose.position.y + C) / denominator;
        // 检查平行度是否满足要求
-       if(cos_theta > parallel_threshold)
+       if(candidate_parallel)
        {
-         // 计算垂直距离
-         const double A = dy_wall;
-         const double B = -dx_wall;
-         const double C = wall_end.x * wall_start.y - wall_start.x * wall_end.y;
-         
-         const double numerator = std::fabs(A * start_pose.x + B * start_pose.y + C);
-         const double denominator = std::hypot(A, B);
-         const double avg_distance = numerator / denominator;
-         
-         RCLCPP_INFO_THROTTLE(logger_, *(clock_), 2000, "[updateCurbLineVec] Edge following: 墙线与路径夹角: %.2f, 平均距离: %.2f",
-                              cos_theta * 180.0 / M_PI, avg_distance);
-
-         const double robot_to_edge_distance =
-           std::fabs(A * robot_pose.pose.position.x + B * robot_pose.pose.position.y + C) / denominator;
-         RCLCPP_INFO_THROTTLE(logger_, *(clock_), 2000, "[updateCurbLineVec] Edge following: 机器人与贴边线的距离: %.2f", 
-                              robot_to_edge_distance);
-         
          // 记录满足平行度且距离最小的墙线
-         if (avg_distance <= distance_tolerance && avg_distance < min_distance) 
+         if (candidate_path_distance <= distance_tolerance && candidate_path_distance < min_distance) 
          {
            found_valid_wall = true;
-           min_distance = avg_distance;
-           best_robot_to_edge_distance = robot_to_edge_distance;
+           min_distance = candidate_path_distance;
+           best_robot_to_edge_distance = candidate_robot_distance;
            best_wall_path = curb_line;
            best_wall_start = wall_start;
            best_wall_end = wall_end;
@@ -541,12 +579,6 @@ void TebLocalPlannerROS::updateWallLineVec(
      // Switch to edge-following mode parameters
      switchParameterMode(true);
      
-     RCLCPP_INFO_THROTTLE(logger_, *(clock_), 2000, "[updateCurbLineVec] Edge following: 选择最佳墙线距离: %.2f", min_distance);
-     RCLCPP_INFO_THROTTLE(logger_, *(clock_), 2000, "[updateCurbLineVec] Edge following: 最小障碍物距离: %.2f, 最优时间权重: %.2f, 墙线距离权重: %.2f, 侧隙Pull: %.2f", 
-                          cfg_->obstacles.min_obstacle_dist, 
-                          cfg_->optim.weight_optimaltime, cfg_->optim.weight_wall_line_dist,
-                          cfg_->optim.weight_wall_side_pull);
-     
      // 发布可视化标记
      visualization_msgs::msg::Marker marker_msg;
      marker_msg.ns = "teb_local_planner";
@@ -578,7 +610,6 @@ void TebLocalPlannerROS::updateWallLineVec(
    }
    else 
    {
-     RCLCPP_WARN_THROTTLE(logger_, *(clock_), 2000, "[updateCurbLineVec] Edge following: 没有找到合适的墙线，准备退出贴边/清空贴边配置");
      // 6. 如果没有找到合适的墙线，检查是否需要清除现有配置
      if(wall_line_points_.size() > 0)
      {
@@ -586,7 +617,7 @@ void TebLocalPlannerROS::updateWallLineVec(
        if (time_diff.seconds() > keep_wall_line_time_)
        {
          wall_line_points_.clear();
-         RCLCPP_INFO_THROTTLE(logger_, *(clock_), 2000,
+         RCLCPP_INFO(logger_,
                      "[updateCurbLineVec] Edge following: 超过 keep_wall_line_time(%.2fs)，清空贴边配置并退出贴边模式",
                      keep_wall_line_time_);
          
@@ -595,6 +626,40 @@ void TebLocalPlannerROS::updateWallLineVec(
        }
      }
    }
+   const bool have_curb_candidate = curb_line.poses.size() >= 2;
+   std::string candidate_segment = "N/A";
+   if (have_curb_candidate) {
+     std::ostringstream segment;
+     segment << std::fixed << std::setprecision(2)
+             << "(" << curb_line.poses.front().pose.position.x << ","
+             << curb_line.poses.front().pose.position.y << ")-("
+             << curb_line.poses.back().pose.position.x << ","
+             << curb_line.poses.back().pose.position.y << ")";
+     candidate_segment = segment.str();
+   }
+   const bool have_curb_geometry = candidate_angle_deg >= 0.0;
+   const char * candidate_status = found_valid_wall ? "已选中" :
+     (!have_curb_candidate ? "无候选线" :
+     (!have_curb_geometry ? "墙线过短" :
+     (!candidate_parallel ? "角度不符" : "距离超限")));
+   const std::string wall_length_text = formatEdgeLogMetric(candidate_wall_length, have_curb_candidate, " m");
+   const std::string angle_text = formatEdgeLogMetric(candidate_angle_deg, have_curb_geometry, "°");
+   const std::string path_distance_text = formatEdgeLogMetric(candidate_path_distance, have_curb_geometry, " m");
+   const std::string robot_distance_text = formatEdgeLogMetric(candidate_robot_distance, have_curb_geometry, " m");
+   RCLCPP_INFO_THROTTLE(
+     logger_, *(clock_), 2000,
+     "[Edge following][curb] 状态=%s 车辆=%zu 路径长=%.2f m 候选点数=%zu "
+     "墙线长=%s 夹角=%s 平行=%s 路径起点距墙=%s 机器人距墙=%s "
+     "选中=%d 贴边中=%d 候选线段=%s "
+     "障碍距离=%.2f m 时间权重=%.2f 墙线权重=%.2f 侧隙Pull=%.2f",
+     candidate_status, nearby_vehicle_count, path_length, curb_line.poses.size(),
+     wall_length_text.c_str(), angle_text.c_str(),
+     have_curb_geometry ? (candidate_parallel ? "1" : "0") : "N/A",
+     path_distance_text.c_str(), robot_distance_text.c_str(),
+     found_valid_wall ? 1 : 0, is_edge_following_mode_ ? 1 : 0,
+     candidate_segment.c_str(),
+     cfg_->obstacles.min_obstacle_dist, cfg_->optim.weight_optimaltime,
+     cfg_->optim.weight_wall_line_dist, cfg_->optim.weight_wall_side_pull);
  }
  
  

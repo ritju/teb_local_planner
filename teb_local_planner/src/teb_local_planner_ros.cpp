@@ -1158,8 +1158,33 @@ void TebLocalPlannerROS::configure(
   }
 
   jump_prune_transformed_plan:
+  // Publish the same short local path used for edge matching on every control
+  // cycle, including cycles where edge following is disabled.
+  nav_msgs::msg::Path edge_reference_path;
+  if (!transformed_plan.empty()) {
+    edge_reference_path.header = transformed_plan.front().header;
+    size_t end_index = transformed_plan.size() - 1;
+    double accumulated_dist_m = 0.0;
+    for (size_t i = 1; i < transformed_plan.size(); ++i) {
+      accumulated_dist_m += distance_points2d(
+        transformed_plan[i - 1].pose.position,
+        transformed_plan[i].pose.position);
+      if (accumulated_dist_m >= cfg_->wall_line.transform_path_line_length) {
+        end_index = i;
+        break;
+      }
+    }
+    edge_reference_path.poses.assign(
+      transformed_plan.begin(), transformed_plan.begin() + end_index + 1);
+  } else {
+    edge_reference_path.header.frame_id = cfg_->map_frame;
+    edge_reference_path.header.stamp = clock_->now();
+  }
+  if (transformed_path) {
+    transformed_path->publish(edge_reference_path);
+  }
   if (detail::useCurbOrWallEnv() != nullptr && transformed_plan.size() > 1) {
-     runEdgeFollowingPathUpdate(transformed_plan, robot_pose);
+     runEdgeFollowingPathUpdate(edge_reference_path, robot_pose);
   }
  
   // update via-points container
